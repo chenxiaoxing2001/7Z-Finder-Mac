@@ -12,6 +12,16 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSWind
     private let compressionEngine = CompressionEngine()
     private let hudController = ProgressHUDController()
 
+    private var passwordPanel: PasswordPanel?
+    private lazy var passwords = PasswordQueue { [weak self] prompt, reply in
+        guard let self else { reply(nil, false); return }
+        let panel = PasswordPanel(prompt: prompt, anchor: self.hudController.panelFrame) { [weak self] password, share in
+            self?.passwordPanel = nil
+            reply(password, share)
+        }
+        self.passwordPanel = panel
+        panel.showPrompt()
+    }
     private var jobs = JobTracker()
     private var openedByJob = false
     private var quitWhenDone = false
@@ -218,6 +228,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSWind
         • 压缩到.7z：单文件夹直压；散落或混合文件自动打包至「归档.7z」
         • 压缩到.7z并删除：压缩并校验完整性后，自动将源文件移至废纸篓
         • 解压.7z / 双击 .7z：自动解压到压缩包所在文件夹，同名项自动编号，不覆盖已有内容
+        • 加密 .7z 可输入密码、重试、跳过或在本批复用密码
         • 支持多层中文路径、本地 .xz 候选包识别与确认安装、多屏幕半透明胶囊进度条与深浅色自适应。
         """
         alert.alertStyle = .informational
@@ -284,13 +295,20 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSWind
     }
 
     private func handleJob(_ request: CompressionJob) {
-        for job in request.independentTasks { submit(job) }
+        let tasks = request.independentTasks
+        if request.mode == .extract { passwords.register(tasks) }
+        for job in tasks { submit(job) }
     }
 
     private func submit(_ job: CompressionJob) {
         guard jobs.begin(job.id) else { return }
         hudController.enqueue(job)
-        compressionEngine.run(job: job) { [weak self] phase in
+        compressionEngine.run(job: job, requestPassword: { [weak self] rejected, reply in
+            DispatchQueue.main.async { [weak self] in
+                guard let self else { reply(nil); return }
+                self.passwords.request(job, rejected: rejected, reply: reply)
+            }
+        }) { [weak self] phase in
             DispatchQueue.main.async { [weak self] in
                 self?.consume(phase, job: job)
             }
@@ -301,6 +319,13 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSWind
         guard jobs.accept(phase, for: job.id) else { return }
         if case let .failed(message) = phase { failures.append("\(job.itemPaths.first ?? "")\n\(message)") }
         hudController.update(id: job.id, phase: phase)
+        if job.mode == .extract {
+            switch phase {
+            case .completed: passwords.finish(job.id, success: true)
+            case .failed, .skipped: passwords.finish(job.id, success: false)
+            default: break
+            }
+        }
     }
 
     private func showResults() {

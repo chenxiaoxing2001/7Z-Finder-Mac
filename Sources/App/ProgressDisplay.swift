@@ -28,11 +28,11 @@ struct ProgressEntry: Identifiable, Equatable {
 
     var finished: Bool {
         switch phase {
-        case .completed, .failed: return true
+        case .completed, .failed, .skipped: return true
         default: return false
         }
     }
-    var waiting: Bool { phase == .idle }
+    var waiting: Bool { phase == .idle || phase == .waitingForPassword }
     var label: String {
         if case .completed(let output, _, _) = phase { return output }
         return name
@@ -40,6 +40,8 @@ struct ProgressEntry: Identifiable, Equatable {
     var stage: String {
         switch phase {
         case .idle: return mode == .extract ? "等待解压" : "等待压缩"
+        case .waitingForPassword: return "等待密码"
+        case .skipped: return "已跳过"
         case .preparing: return "准备中"
         case .staging: return "整理中"
         case .compressing: return "压缩中"
@@ -53,7 +55,7 @@ struct ProgressEntry: Identifiable, Equatable {
 
     var progress: Double? {
         switch phase {
-        case .idle: return 0
+        case .idle, .waitingForPassword, .skipped: return 0
         case .compressing(let value, _), .extracting(let value, _), .verifying(let value, _):
             return value > 0 ? min(value, 1) : nil
         case .completed, .failed: return 1

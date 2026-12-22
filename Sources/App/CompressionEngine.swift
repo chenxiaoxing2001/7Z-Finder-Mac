@@ -43,26 +43,65 @@ final class CompressionEngine: Sendable {
         self.trash = trash
     }
 
-    func run(job: CompressionJob, onProgress: @escaping ProgressCallback) {
-        // Capture selection identity off the UI thread, before waiting for the previous job.
+    typealias PasswordReply = @Sendable (String?) -> Void
+    typealias PasswordRequest = @Sendable (_ rejected: Bool, _ resume: @escaping PasswordReply) -> Void
+    private struct PasswordNeeded: Error {}
+    private struct PasswordInput: Sendable {
+        let value: String
+        let engine: Stamp
+    }
+
+    static func acceptsPassword(_ text: String) -> Bool {
+        !text.isEmpty && text.utf8.count <= 4095 &&
+            !text.utf8.contains(where: { $0 == 0 || $0 == 10 || $0 == 13 })
+    }
+
+    func run(job: CompressionJob, requestPassword: PasswordRequest? = nil, onProgress: @escaping ProgressCallback) {
         intake.async {
-            let selection = Result {
-                try self.selection(for: job)
+            do {
+                // Freeze the selection once. A retry must still refer to the same archive.
+                let (sources, skipped) = try self.selection(for: job)
+                self.schedule(sources, skipped: skipped, mode: job.mode, input: nil,
+                              request: requestPassword, progress: onProgress)
+            } catch {
+                onProgress(.failed(message: error.localizedDescription))
             }
-            let paths = (try? selection.get().0.map { $0.url.path }) ?? job.itemPaths
-            self.scheduler.submit(paths: paths, exclusive: job.mode == .trashSource) {
-                onProgress(.preparing)
-                do {
-                    let (sources, skipped) = try selection.get()
-                    let tool = try SevenZipManager.resolvedExecutableURL()
-                    if job.mode == .extract {
-                        try self.extract(sources, skipped: skipped, using: tool, progress: onProgress)
-                    } else {
-                        try self.compress(sources, deleting: job.mode == .trashSource, using: tool, progress: onProgress)
-                    }
-                } catch {
-                    onProgress(.failed(message: error.localizedDescription))
+        }
+    }
+
+    private func schedule(_ sources: [Source], skipped: [String], mode: CompressionMode,
+                          input: PasswordInput?, request: PasswordRequest?, progress: @escaping ProgressCallback) {
+        scheduler.submit(paths: sources.map { $0.url.path }, exclusive: mode == .trashSource) {
+            progress(.preparing)
+            do {
+                let tool = try SevenZipManager.resolvedExecutableURL()
+                guard mode == .extract else {
+                    try self.compress(sources, deleting: mode == .trashSource, using: tool, progress: progress)
+                    return
                 }
+                let stamp = try Stamp(tool)
+                if let input, input.engine != stamp {
+                    throw CompressionEngineError.extractionFailed("等待密码期间引擎已更换，请重新解压。")
+                }
+                do {
+                    try self.extract(sources, skipped: skipped, using: tool, password: input?.value, progress: progress)
+                } catch is PasswordNeeded {
+                    guard let request else {
+                        progress(.failed(message: "此压缩包需要解压密码。"))
+                        return
+                    }
+                    // Return the worker and path reservation while the user is typing.
+                    progress(.waitingForPassword)
+                    request(input != nil) { answer in
+                        guard let answer else { progress(.skipped); return }
+                        progress(.idle)
+                        let response = PasswordInput(value: answer, engine: stamp)
+                        self.schedule(sources, skipped: skipped, mode: mode, input: response,
+                                      request: request, progress: progress)
+                    }
+                }
+            } catch {
+                progress(.failed(message: error.localizedDescription))
             }
         }
     }
@@ -410,7 +449,7 @@ final class CompressionEngine: Sendable {
 
     // MARK: - Extraction
 
-    private func extract(_ archives: [Source], skipped: [String], using tool: URL, progress: ProgressCallback) throws {
+    private func extract(_ archives: [Source], skipped: [String], using tool: URL, password: String?, progress: ProgressCallback) throws {
         var finished = 0
         var failures = skipped
         var lastName = archives[0].url.lastPathComponent
@@ -424,8 +463,12 @@ final class CompressionEngine: Sendable {
                 }
                 try inWorkspace(in: parent) { root in
                     progress(.extracting(progress: 0, detail: archive.lastPathComponent))
-                    try unpack(archive, into: root, using: tool, failure: CompressionEngineError.extractionFailed) {
+                    try unpack(archive, into: root, using: tool, interactive: archives.count == 1,
+                               password: password, failure: CompressionEngineError.extractionFailed) {
                         progress(.extracting(progress: $0, detail: archive.lastPathComponent))
+                    }
+                    guard try Stamp(archive) == source.stamp else {
+                        throw CompressionEngineError.invalidSelection("压缩包已发生变化")
                     }
                     let items = try FileManager.default.contentsOfDirectory(at: root, includingPropertiesForKeys: nil)
                     guard !items.isEmpty else {
@@ -441,6 +484,8 @@ final class CompressionEngine: Sendable {
                     }
                 }
                 finished += 1
+            } catch is PasswordNeeded {
+                throw PasswordNeeded()
             } catch {
                 let partial = published.isEmpty ? "" : "\n已经解出：\(published.joined(separator: "\n"))"
                 failures.append("\(archive.path)：\(error.localizedDescription)\(partial)")
@@ -456,21 +501,34 @@ final class CompressionEngine: Sendable {
 
     private typealias Failure = (String) -> CompressionEngineError
 
-    private func unpack(_ archive: URL, into destination: URL, using tool: URL,
-                        failure: Failure, percent: (Double) -> Void) throws {
+    private func unpack(_ archive: URL, into destination: URL, using tool: URL, interactive: Bool = false,
+                        password: String? = nil, failure: Failure, percent: (Double) -> Void) throws {
         try runTool(tool, ["x", "-aou", "-o\(destination.path)"], [archive.path], in: destination,
-                    failure: failure, percent: percent)
+                    interactive: interactive, password: password, failure: failure, percent: percent)
     }
 
     /// One combined pipe is drained synchronously on the engine's worker queue. No
     /// callbacks from an earlier process can outlive its final status or the next job.
     private func runTool(_ tool: URL, _ options: [String], _ paths: [String], in directory: URL,
-                         failure: Failure, percent: (Double) -> Void) throws {
+                         interactive: Bool = false, password: String? = nil, failure: Failure, percent: (Double) -> Void) throws {
         let child = Process()
         child.executableURL = tool
-        child.arguments = options + ["-bso0", "-bsp1", "-spd", "-y", "--"] + paths
+        child.arguments = options + [interactive ? "-bso1" : "-bso0", "-bsp1", "-spd", "-y", "--"] + paths
         child.currentDirectoryURL = directory
-        child.standardInput = FileHandle.nullDevice
+        if let password {
+            guard interactive, Self.acceptsPassword(password) else {
+                throw failure("密码过长或含换行等不支持的字符。")
+            }
+            // A single bounded line fits in a fresh macOS pipe. Fill before launch
+            // to avoid a broken pipe if 7zz exits without reading its input.
+            let input = Pipe()
+            try input.fileHandleForWriting.write(contentsOf: Data((password + "\n").utf8))
+            try input.fileHandleForWriting.close()
+            child.standardInput = input.fileHandleForReading
+            child.arguments?.insert("-sccUTF-8", at: 1)
+        } else {
+            child.standardInput = FileHandle.nullDevice
+        }
         let pipe = Pipe()
         child.standardOutput = pipe
         child.standardError = pipe
@@ -480,6 +538,8 @@ final class CompressionEngine: Sendable {
         var last = 0
         var tail = Data()
         var carry = ""
+        var prompted = false
+        var rejected = false
         let handle = pipe.fileHandleForReading
         while true {
             let data = handle.availableData
@@ -487,7 +547,13 @@ final class CompressionEngine: Sendable {
             tail.append(data)
             if tail.count > 8192 { tail.removeFirst(tail.count - 8192) }
             let chunk = carry + String(decoding: data, as: UTF8.self)
-            carry = String(chunk.suffix(8))
+            if interactive {
+                if chunk.contains("\nEnter password:") || chunk.contains("\nEnter password (will not be echoed):") {
+                    prompted = true
+                }
+                if chunk.contains("Wrong password?") { rejected = true }
+            }
+            carry = String(chunk.suffix(40))
             let range = NSRange(chunk.startIndex..<chunk.endIndex, in: chunk)
             if let match = pattern.matches(in: chunk, range: range).last,
                let number = Range(match.range(at: 1), in: chunk),
@@ -498,6 +564,15 @@ final class CompressionEngine: Sendable {
         }
         child.waitUntilExit()
         guard child.terminationReason == .exit, child.terminationStatus == 0 else {
+            if interactive, child.terminationReason == .exit, prompted,
+               (password == nil && child.terminationStatus == 255) ||
+               (password != nil && child.terminationStatus == 2 && rejected) {
+                throw PasswordNeeded()
+            }
+            // Do not forward diagnostics from a password-bearing invocation.
+            if password != nil {
+                throw failure("无法完成解压，请检查文件完整性、目录权限和剩余空间（退出码 \(child.terminationStatus)）。")
+            }
             let error = String(decoding: tail, as: UTF8.self)
                 .components(separatedBy: .controlCharacters)
                 .map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
@@ -530,7 +605,7 @@ private final class JobScheduler: @unchecked Sendable {
     private let admission = DispatchQueue(label: "com.local.sevenzmounter.admission", qos: .userInitiated)
     private let workers = DispatchQueue(label: "com.local.sevenzmounter.workers", qos: .userInitiated, attributes: .concurrent)
     private var active = [UUID: Request]()
-    private var pending = [Request]()
+    private var pending = [Request?]()
     private var head = 0
 
     func submit(paths: [String], exclusive: Bool, execute: @escaping @Sendable () -> Void) {
@@ -545,8 +620,9 @@ private final class JobScheduler: @unchecked Sendable {
     private func startNext() {
         dispatchPrecondition(condition: .onQueue(admission))
         while active.count < 2 && head < pending.count {
-            let request = pending[head]
+            guard let request = pending[head] else { head += 1; continue }
             if active.values.contains(where: { $0.conflicts(with: request) }) { return }
+            pending[head] = nil // Release captured credentials without waiting for queue compaction.
             head += 1
             if head == pending.count || (head >= 128 && head * 2 >= pending.count) {
                 pending.removeFirst(head)

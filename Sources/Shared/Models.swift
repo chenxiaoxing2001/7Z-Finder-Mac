@@ -5,7 +5,7 @@ public enum AppConstants {
     public static let appBundleID = "com.local.sevenzmounter"
     public static let extensionBundleID = "com.local.sevenzmounter.findersync"
     public static let urlScheme = "sevenzmounter"
-    public static let fallbackVersion = "1.0.4"
+    public static let fallbackVersion = "1.0.5"
 
     public static let menuTitleExtract = "解压.7z"
     public static let menuTitleCompress = "压缩到.7z"
@@ -128,6 +128,8 @@ public struct CompressionJob: Codable, Sendable {
 
 public enum CompressionHUDPhase: Equatable, Sendable {
     case idle
+    case waitingForPassword
+    case skipped
     case preparing
     case staging(detail: String)
     case compressing(progress: Double, detail: String)

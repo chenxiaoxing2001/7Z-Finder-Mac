@@ -10,7 +10,10 @@ enum WorkflowRegression {
         defer { try? fm.removeItem(at: root) }
         try testQueue(root)
         testDisplay()
-        if CommandLine.arguments.contains("--with-configured-engine") { try realEngine(root) }
+        if CommandLine.arguments.contains("--with-configured-engine") {
+            try realEngine(root)
+            try PasswordRegression().run(in: root)
+        }
     }
 
     static func testQueue(_ root: URL) throws {

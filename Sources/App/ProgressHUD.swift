@@ -20,6 +20,7 @@ final class ProgressHUDController {
     private var fading = false
     private var generation = 0
     var isDisplaying: Bool { !rows.isEmpty || panel != nil }
+    var panelFrame: CGRect? { panel?.frame }
     var onIdle: (() -> Void)?
 
     func enqueue(_ job: CompressionJob) {
@@ -130,7 +131,7 @@ final class ProgressHUDController {
     }
 }
 
-private struct FrostedBackground: NSViewRepresentable {
+struct FrostedBackground: NSViewRepresentable {
     func makeNSView(context: Context) -> NSVisualEffectView {
         let view = NSVisualEffectView()
         view.material = .hudWindow
@@ -198,6 +199,8 @@ private struct TaskRow: View {
 
     private var appearance: (String, Color) {
         switch entry.phase {
+        case .waitingForPassword: return ("lock.fill", .orange)
+        case .skipped: return ("forward.end.fill", .gray)
         case .idle: return ("clock", .gray)
         case .completed: return ("checkmark", .green)
         case .failed: return ("exclamationmark", .red)
