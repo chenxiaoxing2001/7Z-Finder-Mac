@@ -1,0 +1,16 @@
+.DS_Store
+._*
+/7Z/
+/历史版本/
+*弹窗*.md
+*.app/
+*.dmg
+*.tar.xz
+*.xz
+*.7z
+7zz
+/.github-upload/
+/.7zmounter-build.*/
+/.update-*/
+/.hud-revision/
+.env*
