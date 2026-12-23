@@ -8,6 +8,7 @@ enum CompressionEngineError: LocalizedError {
     case extractionFailed(String)
     case verificationFailed(String)
     case trashFailed(String)
+    case insufficientSpace(String)
 
     var errorDescription: String? {
         switch self {
@@ -23,6 +24,8 @@ enum CompressionEngineError: LocalizedError {
             return "校验失败，已保留源文件：\(detail)"
         case .trashFailed(let detail):
             return "压缩包已保存，未能完成清理：\(detail)"
+        case .insufficientSpace(let detail):
+            return "磁盘空间不足：\(detail)"
         }
     }
 }
@@ -30,17 +33,22 @@ enum CompressionEngineError: LocalizedError {
 final class CompressionEngine: Sendable {
     typealias ProgressCallback = @Sendable (CompressionHUDPhase) -> Void
     typealias TrashHandler = @Sendable (URL) throws -> URL?
+    typealias AvailableSpaceProvider = @Sendable (URL) -> Int64?
 
     private let intake = DispatchQueue(label: "com.local.sevenzmounter.selection", qos: .userInitiated)
     private let scheduler = JobScheduler()
     private let trash: TrashHandler
+    private let availableSpace: AvailableSpaceProvider
 
     init(trash: @escaping TrashHandler = { source in
         var moved: NSURL?
         try FileManager.default.trashItem(at: source, resultingItemURL: &moved)
         return moved as URL?
+    }, availableSpace: @escaping AvailableSpaceProvider = { url in
+        CompressionEngine.volumeAvailableBytes(for: url)
     }) {
         self.trash = trash
+        self.availableSpace = availableSpace
     }
 
     typealias PasswordReply = @Sendable (String?) -> Void
@@ -71,12 +79,15 @@ final class CompressionEngine: Sendable {
 
     private func schedule(_ sources: [Source], skipped: [String], mode: CompressionMode,
                           input: PasswordInput?, request: PasswordRequest?, progress: @escaping ProgressCallback) {
-        scheduler.submit(paths: sources.map { $0.url.path }, exclusive: mode == .trashSource) {
+        let totalBytes = CompressionPolicy.saturatedSum(sources.map(\.bytes))
+        scheduler.submit(paths: sources.map { $0.url.path },
+                         exclusive: CompressionPolicy.isExclusive(mode: mode, totalBytes: totalBytes)) {
             progress(.preparing)
             do {
                 let tool = try SevenZipManager.resolvedExecutableURL()
                 guard mode == .extract else {
-                    try self.compress(sources, deleting: mode == .trashSource, using: tool, progress: progress)
+                    try self.compress(sources, deleting: mode == .trashSource, using: tool,
+                                      totalBytes: totalBytes, progress: progress)
                     return
                 }
                 let stamp = try Stamp(tool)
@@ -119,6 +130,23 @@ final class CompressionEngine: Sendable {
         let size: off_t
         let mtime, mtimeNS, ctime, ctimeNS: Int
 
+        /// Content-oriented equality used by the manifest checks.
+        ///
+        /// - Directory timestamps and sizes are ignored: Finder creating or updating
+        ///   `.DS_Store` while the user browses a folder changes them without changing
+        ///   any archived content.
+        /// - `ctime` is ignored: Finder labels, Quick Look "last used" dates and other
+        ///   extended-attribute updates change ctime while file content and mtime stay
+        ///   identical. Both are common while a large external-drive folder is browsed.
+        ///
+        /// Identity, type, size and modification time are still compared for regular
+        /// files and links, so content edits and atomic replacements are still detected.
+        static func == (lhs: Stamp, rhs: Stamp) -> Bool {
+            guard lhs.id == rhs.id, lhs.mode == rhs.mode else { return false }
+            if lhs.isFolder { return true }
+            return lhs.size == rhs.size && lhs.mtime == rhs.mtime && lhs.mtimeNS == rhs.mtimeNS
+        }
+
         var isFolder: Bool { mode & S_IFMT == S_IFDIR }
         var isFile: Bool { mode & S_IFMT == S_IFREG }
         var isLink: Bool { mode & S_IFMT == S_IFLNK }
@@ -144,6 +172,8 @@ final class CompressionEngine: Sendable {
         let url: URL
         let stamp: Stamp
         let original: Manifest?
+        /// Total logical bytes of the file, or of all regular files below a folder.
+        let bytes: Int64
     }
 
     private func selection(for job: CompressionJob) throws -> ([Source], [String]) {
@@ -165,7 +195,7 @@ final class CompressionEngine: Sendable {
                     guard stamp.isFile, seen.insert(stamp.id).inserted else {
                         throw CompressionEngineError.invalidSelection("不是普通文件或重复选择：\(path)")
                     }
-                    sources.append(Source(url: url, stamp: stamp, original: nil))
+                    sources.append(Source(url: url, stamp: stamp, original: nil, bytes: Int64(stamp.size)))
                 } catch {
                     skipped.append(error.localizedDescription)
                 }
@@ -179,7 +209,10 @@ final class CompressionEngine: Sendable {
             if stamp.isFolder, try stamp.id.device != Stamp(parent).id.device {
                 throw CompressionEngineError.invalidSelection("不能压缩整个挂载卷：\(path)")
             }
-            sources.append(Source(url: url, stamp: stamp, original: nil))
+            // Walking the manifest once here both validates the folder before scheduling
+            // and measures its size for large-job scheduling and readback space planning.
+            let bytes = stamp.isFile ? Int64(stamp.size) : logicalBytes(of: try manifest(at: url))
+            sources.append(Source(url: url, stamp: stamp, original: nil, bytes: bytes))
         }
         if sources.isEmpty && !skipped.isEmpty {
             throw CompressionEngineError.extractionFailed(skipped.joined(separator: "\n"))
@@ -206,9 +239,13 @@ final class CompressionEngine: Sendable {
         let recorded = try sources.map { source in
             let original = try manifest(at: source.url)
             guard original[""] == source.stamp else { throw changed(source.url) }
-            return Source(url: source.url, stamp: source.stamp, original: original)
+            return Source(url: source.url, stamp: source.stamp, original: original, bytes: source.bytes)
         }
         return (recorded, skipped)
+    }
+
+    private func logicalBytes(of manifest: Manifest) -> Int64 {
+        CompressionPolicy.saturatedSum(manifest.values.compactMap { $0.isFile ? Int64($0.size) : nil })
     }
 
     private func changed(_ url: URL) -> CompressionEngineError {
@@ -230,6 +267,9 @@ final class CompressionEngine: Sendable {
             result[key] = stamp
             if stamp.isFolder {
                 for name in try fm.contentsOfDirectory(atPath: item.path) {
+                    // Finder view metadata, not user content. It can appear or be rewritten
+                    // at any time while a folder is open in a Finder window.
+                    if name == ".DS_Store" { continue }
                     let child = item.appendingPathComponent(name, isDirectory: false)
                     pending.append((child, key.isEmpty ? name : "\(key)/\(name)"))
                 }
@@ -342,9 +382,16 @@ final class CompressionEngine: Sendable {
                     .folding(options: .caseInsensitive, locale: Locale(identifier: "en_US_POSIX"))
                 if names.insert(key).inserted && (try? Stamp(target)) == nil { break }
             } while true
-            // FileManager copying is exclusive and preserves symlinks. Never delete a
-            // pre-existing destination as a "fallback" after a failed copy.
-            try FileManager.default.copyItem(at: source.url, to: target)
+            // Prefer an APFS copy-on-write clone. The staged snapshot stays independent of
+            // later edits to the source but does not require another full copy on disk.
+            do {
+                try StagingCloner.materialize(from: source.url, to: target)
+            } catch let error as NSError where error.domain == NSPOSIXErrorDomain &&
+                        (error.code == Int(ENOSPC) || error.code == Int(EDQUOT)) {
+                throw CompressionEngineError.insufficientSpace(
+                    "整理待压缩内容时空间不足。此磁盘无法使用写时复制克隆，暂存需要与源文件等量的额外空间。请释放空间后重试。"
+                )
+            }
             let staged = try manifest(at: target)
             if staged.values.contains(where: { $0.isLink }) { hasLinks = true }
             return target
@@ -354,7 +401,8 @@ final class CompressionEngine: Sendable {
 
     // MARK: - Compression
 
-    private func compress(_ sources: [Source], deleting: Bool, using tool: URL, progress: ProgressCallback) throws {
+    private func compress(_ sources: [Source], deleting: Bool, using tool: URL,
+                          totalBytes: Int64, progress: ProgressCallback) throws {
         let first = sources[0]
         let directory = first.url.deletingLastPathComponent()
         let multiple = sources.count > 1
@@ -370,7 +418,15 @@ final class CompressionEngine: Sendable {
             let temporary = root.appendingPathComponent("pending.7z", isDirectory: false)
 
             progress(.compressing(progress: 0, detail: archiveName))
-            try runTool(tool, ["a", "-t7z", "-mx=5", "-mmt=\(max(1, min(8, ProcessInfo.processInfo.activeProcessorCount / 2)))", "-snl"], [temporary.path, targetName],
+            let threads = CompressionPolicy.threadCount(totalBytes: totalBytes)
+            var compressOptions = ["a", "-t7z", "-mx=5", "-mmt=\(threads)", "-snl"]
+            if sources.contains(where: { $0.stamp.isFolder }) {
+                // Finder's view metadata is excluded from folder archives; it is recreated
+                // automatically and must not make a running compression look "changed".
+                // -spd disables wildcard expansion, so exclude the literal name recursively.
+                compressOptions.append("-xr!.DS_Store")
+            }
+            try runTool(tool, compressOptions, [temporary.path, targetName],
                         in: input, failure: CompressionEngineError.compressionFailed) {
                 progress(.compressing(progress: $0, detail: archiveName))
             }
@@ -385,6 +441,17 @@ final class CompressionEngine: Sendable {
                 progress(.verifying(progress: checkReadback ? $0 * 0.45 : $0, detail: detail))
             }
             if checkReadback {
+                // Readback extracts a complete second copy beside the pending archive.
+                // Fail clearly before doing that work if the volume cannot hold it. The
+                // source is still untouched, so no cleanup or rollback is needed.
+                let required = CompressionPolicy.readbackRequiredBytes(for: totalBytes)
+                if let available = availableSpace(root), available < required {
+                    throw CompressionEngineError.insufficientSpace("""
+                        回读校验约需 \(ByteCountFormatter.string(fromByteCount: required, countStyle: .file)) 可用空间，\
+                        当前仅剩 \(ByteCountFormatter.string(fromByteCount: available, countStyle: .file))。\
+                        源文件尚未改动，请释放磁盘空间后重试。
+                        """)
+                }
                 // A successful 't' cannot detect a missing input. Read the archive back
                 // and compare every entry (including empty directories) before publishing.
                 let restored = try makeDirectory("restored", in: root)
@@ -415,6 +482,18 @@ final class CompressionEngine: Sendable {
             return archive.lastPathComponent
         }
         progress(.completed(archiveName: publishedName, trashedCount: deleting ? sources.count : 0, isExtract: false))
+    }
+
+    /// Free space reported for the volume holding `url`, or nil when the filesystem cannot
+    /// provide a reliable estimate (for example some network providers).
+    static func volumeAvailableBytes(for url: URL) -> Int64? {
+        guard let values = try? url.resourceValues(forKeys: [
+            .volumeAvailableCapacityForImportantUsageKey,
+            .volumeAvailableCapacityKey
+        ]) else { return nil }
+        if let important = values.volumeAvailableCapacityForImportantUsage { return important }
+        if let basic = values.volumeAvailableCapacity { return Int64(basic) }
+        return nil
     }
 
     private func moveToTrash(_ sources: [Source], archive: URL, compressed: Stamp) throws {
@@ -577,6 +656,11 @@ final class CompressionEngine: Sendable {
                 .components(separatedBy: .controlCharacters)
                 .map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
                 .filter { !$0.isEmpty }.suffix(4).joined(separator: " ")
+            if error.localizedCaseInsensitiveContains("No space left on device") ||
+                error.localizedCaseInsensitiveContains("not enough space") ||
+                error.localizedCaseInsensitiveContains("There is not enough space on the disk") {
+                throw failure("磁盘空间不足，无法完成写入。请释放磁盘空间后重试。")
+            }
             throw failure(error.isEmpty ? "退出码 \(child.terminationStatus)" : error)
         }
     }

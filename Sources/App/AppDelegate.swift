@@ -11,6 +11,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSWind
 
     private let compressionEngine = CompressionEngine()
     private let hudController = ProgressHUDController()
+    private let logViewer = LogViewerWindowController()
 
     private var passwordPanel: PasswordPanel?
     private lazy var passwords = PasswordQueue { [weak self] prompt, reply in
@@ -76,6 +77,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSWind
                     hudController.enqueue(invalid)
                     hudController.update(id: invalid.id, phase: .failed(message: error.localizedDescription))
                     failures.append(error.localizedDescription)
+                    AppLog.shared.error("任务", "无法接收访达任务", detail: "错误：\(error.localizedDescription)")
                 }
             } else if url.isFileURL, !url.hasDirectoryPath, url.pathExtension.lowercased() == "7z" {
                 archives.append(url.standardizedFileURL.path)
@@ -270,6 +272,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSWind
         vm.onForceQuit = { [weak self] in
             self?.forceQuit()
         }
+        vm.onOpenLogs = { [weak self] in
+            self?.logViewer.show()
+        }
         self.settingsViewModel = vm
 
         let hosting = NSHostingController(rootView: SettingsView(viewModel: vm))
@@ -318,6 +323,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSWind
     private func consume(_ phase: CompressionHUDPhase, job: CompressionJob) {
         guard jobs.accept(phase, for: job.id) else { return }
         if case let .failed(message) = phase { failures.append("\(job.itemPaths.first ?? "")\n\(message)") }
+        log(phase, job: job)
         hudController.update(id: job.id, phase: phase)
         if job.mode == .extract {
             switch phase {
@@ -326,6 +332,39 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSWind
             default: break
             }
         }
+    }
+
+    /// Persists task outcomes. Only the user-facing summaries are recorded; passwords and
+    /// raw output from password-bearing 7zz runs never reach this method.
+    private func log(_ phase: CompressionHUDPhase, job: CompressionJob) {
+        let category = job.mode == .extract ? "解压" : "压缩"
+        let name = taskDisplayName(job)
+        switch phase {
+        case .completed(let output, let trashedCount, let isExtract):
+            let result = isExtract
+                ? "输出：\(output)"
+                : "输出：\(output)；移至废纸篓：\(trashedCount) 项"
+            AppLog.shared.info(category, "\(name) 完成", detail: logDetail(job: job, result: result))
+        case .failed(let message):
+            AppLog.shared.error(category, "\(name) 失败", detail: logDetail(job: job, result: "错误：\(message)"))
+        case .skipped:
+            AppLog.shared.warning(category, "\(name) 已跳过", detail: logDetail(job: job, result: "原因：未提供密码，已跳过"))
+        default:
+            break
+        }
+    }
+
+    private func taskDisplayName(_ job: CompressionJob) -> String {
+        let first = job.itemPaths.first ?? "未知项目"
+        let name = URL(fileURLWithPath: first).lastPathComponent
+        return job.itemPaths.count > 1 ? "\(name) 等 \(job.itemPaths.count) 项" : name
+    }
+
+    private func logDetail(job: CompressionJob, result: String) -> String {
+        var lines = ["操作：\(job.mode.displayTitle)", "任务：\(job.id)", "来源："]
+        lines.append(contentsOf: job.itemPaths.map { "- \($0)" })
+        lines.append("结果：\(result)")
+        return lines.joined(separator: "\n")
     }
 
     private func showResults() {

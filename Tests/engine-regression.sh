@@ -49,5 +49,5 @@ EOF
     set -- "$@" -vfsoverlay "$scratch/overlay.yaml" -Xcc -ivfsoverlay -Xcc "$scratch/overlay.yaml"
 fi
 xcrun swiftc "$@" "$project/Sources/Shared/Models.swift" \
-  "$project/Sources/App/CompressionEngine.swift" "$project/Tests/EngineRegression.swift" -o tests
+  "$project/Sources/App/CompressionPolicy.swift" "$project/Sources/App/StagingCloner.swift" "$project/Sources/App/CompressionEngine.swift" "$project/Tests/EngineRegression.swift" -o tests
 ./tests

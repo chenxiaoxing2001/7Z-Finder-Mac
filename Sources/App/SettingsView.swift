@@ -22,6 +22,8 @@ final class SettingsViewModel: ObservableObject {
     @Published var updateError = false
     @Published var updateProgress: Double?
     @Published var onlineTask: Task<Void, Never>?
+    @Published var logSummaryText: String = "暂无记录"
+    @Published var hasLogFile: Bool = false
     private var lastCheck = Date.distantPast
     private var requestID = UUID()
 
@@ -46,18 +48,24 @@ final class SettingsViewModel: ObservableObject {
 
     var onPreferencesChanged: (() -> Void)?
     var onForceQuit: (() -> Void)?
+    var onOpenLogs: (() -> Void)?
 
     @Published var candidate: URL?
     @Published var changingExtension = false
     @Published var checkingExtension = false
     private var refreshID = 0
     private var activeObserver: AnyCancellable?
+    private var logObserver: AnyCancellable?
 
     init() {
         reloadAll()
         activeObserver = NotificationCenter.default.publisher(for: NSApplication.didBecomeActiveNotification)
             .receive(on: RunLoop.main)
             .sink { [weak self] _ in self?.refreshPermissions() }
+        logObserver = NotificationCenter.default.publisher(for: AppLog.didChangeNotification)
+            .receive(on: RunLoop.main)
+            .sink { [weak self] _ in self?.refreshLogSummary() }
+        refreshLogSummary()
     }
 
     func reloadAll() {
@@ -66,6 +74,7 @@ final class SettingsViewModel: ObservableObject {
         runInBackground = config.runInBackground
         showMenuBarIcon = config.showMenuBarIcon
         refreshPermissions()
+        refreshLogSummary()
         guard !engineBusy else { return }
         Task { [weak self] in
             let ready = await Task.detached { SevenZipManager.isReady() }.value
@@ -79,6 +88,7 @@ final class SettingsViewModel: ObservableObject {
     func refreshPermissions() {
         isAccessibilityTrusted = ExtensionManager.isAccessibilityTrusted()
         isDefaultArchiveOpener = DefaultOpenManager.isDefaultOpener()
+        refreshLogSummary()
         launchAtLogin = LaunchAtLoginManager.isEnabled()
         guard !changingExtension else { return }
         refreshID += 1
@@ -94,8 +104,19 @@ final class SettingsViewModel: ObservableObject {
             } else {
                 self.statusIsError = true
                 self.statusMessage = "无法查询访达扩展状态，请在系统设置中确认。"
+                self.logError("访达扩展", "无法查询访达扩展状态", detail: "请在系统设置中确认扩展是否已启用。")
             }
         }
+    }
+
+    private func refreshLogSummary() {
+        let summary = AppLog.shared.summary()
+        logSummaryText = AppLog.shared.summaryText()
+        hasLogFile = summary.bytes > 0
+    }
+
+    private func logError(_ category: String, _ message: String, detail: String? = nil) {
+        AppLog.shared.error(category, message, detail: detail)
     }
 
     func confirmInstall(from url: URL) {
@@ -141,6 +162,7 @@ final class SettingsViewModel: ObservableObject {
             } catch {
                 self.statusIsError = true
                 self.statusMessage = error.localizedDescription
+                self.logError("引擎", "安装 7-Zip 引擎失败", detail: "来源：\(url.path)\n错误：\(error.localizedDescription)")
             }
         }
     }
@@ -269,6 +291,7 @@ final class SettingsViewModel: ObservableObject {
                 } else {
                     self.updateError = true
                     self.updateMessage = error.localizedDescription
+                    self.logError("引擎", "检查或下载 7-Zip 更新失败", detail: "错误：\(error.localizedDescription)")
                 }
             }
         }
@@ -315,6 +338,9 @@ final class SettingsViewModel: ObservableObject {
             changingExtension = false
             statusIsError = !result.success || state?.enabled != newValue
             statusMessage = result.success && statusIsError ? "请在系统设置中确认访达扩展的启用状态。" : result.message
+            if statusIsError {
+                AppLog.shared.error("访达扩展", "无法更新访达右键菜单状态", detail: "目标：\(newValue ? "开启" : "关闭")\n结果：\(result.message)")
+            }
             onPreferencesChanged?()
         }
     }
@@ -324,6 +350,9 @@ final class SettingsViewModel: ObservableObject {
         launchAtLogin = LaunchAtLoginManager.isEnabled()
         statusIsError = !result.success
         statusMessage = result.message
+        if !result.success {
+            AppLog.shared.error("设置", "无法更新开机自启", detail: result.message)
+        }
         onPreferencesChanged?()
     }
 
@@ -346,6 +375,7 @@ final class SettingsViewModel: ObservableObject {
     private func saveFailed() {
         statusIsError = true
         statusMessage = "无法保存设置，请检查配置文件和目录权限。"
+        AppLog.shared.error("设置", "无法保存设置", detail: "请检查配置文件和目录权限。")
     }
 
     func requestAccessibility() {
@@ -367,12 +397,14 @@ final class SettingsViewModel: ObservableObject {
             if let error {
                 self.statusIsError = true
                 self.statusMessage = "设置默认打开程序失败：\(error.localizedDescription)"
+                AppLog.shared.error("设置", "无法设为 .7z 默认打开程序", detail: error.localizedDescription)
             } else if nowDefault {
                 self.statusIsError = false
                 self.statusMessage = "已设为 .7z 默认打开程序：双击即可自动解压到当前文件夹"
             } else {
                 self.statusIsError = true
                 self.statusMessage = "未能设为默认打开程序，请在访达中右键 .7z →「显示简介」→「打开方式」里选择本应用"
+                AppLog.shared.error("设置", "未能设为 .7z 默认打开程序", detail: "请在访达中右键 .7z →「显示简介」→「打开方式」里手动选择本应用。")
             }
         }
     }
@@ -381,6 +413,34 @@ final class SettingsViewModel: ObservableObject {
         let url = previousSource
         guard FileManager.default.fileExists(atPath: url.path) else { return }
         NSWorkspace.shared.activateFileViewerSelecting([url])
+    }
+
+    func openLogs() {
+        onOpenLogs?()
+    }
+
+    func revealLogInFinder() {
+        let log = AppLog.shared
+        if FileManager.default.fileExists(atPath: log.fileURL.path) {
+            NSWorkspace.shared.activateFileViewerSelecting([log.fileURL])
+        } else if FileManager.default.fileExists(atPath: log.directoryURL.path) {
+            NSWorkspace.shared.open(log.directoryURL)
+        }
+    }
+
+    func confirmClearLogs() {
+        guard hasLogFile else { return }
+        let alert = NSAlert()
+        alert.messageText = "清空全部日志？"
+        alert.informativeText = "将删除 app.log 及其轮转备份 app.log.1，此操作无法撤销。"
+        alert.addButton(withTitle: "取消")
+        alert.addButton(withTitle: "清空").hasDestructiveAction = true
+        if alert.runModal() == .alertSecondButtonReturn {
+            AppLog.shared.clear()
+            refreshLogSummary()
+            statusIsError = false
+            statusMessage = "日志已清空"
+        }
     }
 
     func forceQuit() {
@@ -438,6 +498,8 @@ struct SettingsView: View {
                     if !viewModel.statusMessage.isEmpty {
                         statusBanner
                     }
+
+                    logCard
 
                     quitButtonSection
                 }
@@ -807,6 +869,51 @@ struct SettingsView: View {
                         set: { viewModel.toggleShowMenuBarIcon($0) }
                     )
                 )
+            }
+        }
+    }
+
+    private var logCard: some View {
+        glassCard {
+            VStack(alignment: .leading, spacing: 9) {
+                HStack(alignment: .center, spacing: 8) {
+                    Label("运行日志", systemImage: "doc.text.magnifyingglass")
+                        .font(.system(size: 13.5, weight: .semibold))
+                    Spacer(minLength: 6)
+                    Text(viewModel.logSummaryText)
+                        .font(.system(size: 11))
+                        .foregroundStyle(.secondary)
+                        .lineLimit(1)
+                }
+
+                Text("记录每次压缩、解压的结果与失败原因，不包含密码。日志自动轮转，保留最近约 1 MB。")
+                    .font(.system(size: 11))
+                    .foregroundStyle(.secondary)
+                    .fixedSize(horizontal: false, vertical: true)
+
+                HStack(spacing: 10) {
+                    Button("查看日志…") {
+                        viewModel.openLogs()
+                    }
+                    .buttonStyle(.borderedProminent)
+                    .controlSize(.small)
+
+                    Button("在访达中显示") {
+                        viewModel.revealLogInFinder()
+                    }
+                    .buttonStyle(.bordered)
+                    .controlSize(.small)
+                    .disabled(!viewModel.hasLogFile)
+
+                    Spacer()
+
+                    Button("清空日志…") {
+                        viewModel.confirmClearLogs()
+                    }
+                    .buttonStyle(.bordered)
+                    .controlSize(.small)
+                    .disabled(!viewModel.hasLogFile)
+                }
             }
         }
     }

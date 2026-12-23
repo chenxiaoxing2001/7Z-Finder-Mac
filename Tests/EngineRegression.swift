@@ -106,6 +106,27 @@ enum EngineRegression {
             return true
         }
 
+        // Finder writes .DS_Store and updates extended attributes while a folder is open.
+        // Those benign metadata changes must not abort compression of unchanged content.
+        try write("finder/a.jpg", "photo one")
+        try write("finder/sub/b.jpg", "photo two")
+        let finderFolder = path("finder")
+        run("finder metadata changes tolerated", ["finder"], moved: 1) { phase in
+            guard case .compressing = phase else { return false }
+            try! Data("view-metadata".utf8).write(to: finderFolder.appendingPathComponent(".DS_Store"))
+            try! Data("view-metadata".utf8).write(to: finderFolder.appendingPathComponent("sub/.DS_Store"))
+            setxattr(finderFolder.appendingPathComponent("a.jpg").path, "user.finder-touch", "1", 1, 0, 0)
+            return true
+        }
+        // Real content edits during compression are still rejected.
+        try write("finder-edit/a.jpg", "photo one")
+        let finderEdit = path("finder-edit/a.jpg")
+        run("content edit still rejected despite metadata tolerance", ["finder-edit"], fails: true) { phase in
+            guard case .compressing = phase else { return false }
+            try! Data("photo changed".utf8).write(to: finderEdit)
+            return true
+        }
+
         try write("incomplete/first.txt", "first")
         try write("incomplete/second.txt", "second")
         run("valid archive missing input", ["incomplete/first.txt", "incomplete/second.txt"], fails: true)
