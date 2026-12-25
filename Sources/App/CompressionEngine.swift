@@ -36,7 +36,9 @@ final class CompressionEngine: Sendable {
     typealias AvailableSpaceProvider = @Sendable (URL) -> Int64?
 
     private let intake = DispatchQueue(label: "com.local.sevenzmounter.selection", qos: .userInitiated)
-    private let scheduler = JobScheduler()
+    private let scheduler: JobScheduler
+    private let control: JobControl
+    private let options: JobOptions
     private let trash: TrashHandler
     private let availableSpace: AvailableSpaceProvider
 
@@ -47,6 +49,9 @@ final class CompressionEngine: Sendable {
     }, availableSpace: @escaping AvailableSpaceProvider = { url in
         CompressionEngine.volumeAvailableBytes(for: url)
     }) {
+        self.scheduler = JobScheduler()
+        self.control = JobControl()
+        self.options = JobOptions()
         self.trash = trash
         self.availableSpace = availableSpace
     }
@@ -64,30 +69,54 @@ final class CompressionEngine: Sendable {
             !text.utf8.contains(where: { $0 == 0 || $0 == 10 || $0 == 13 })
     }
 
-    func run(job: CompressionJob, requestPassword: PasswordRequest? = nil, onProgress: @escaping ProgressCallback) {
+    // Each invocation owns its cancellation gate and immutable preference snapshot.
+    private init(parent: CompressionEngine, control: JobControl, options: JobOptions) {
+        self.scheduler = parent.scheduler
+        self.trash = parent.trash
+        self.availableSpace = parent.availableSpace
+        self.control = control
+        self.options = options
+    }
+
+    func run(job: CompressionJob, options: JobOptions = .init(), control: JobControl = JobControl(),
+             requestPassword: PasswordRequest? = nil, onProgress: @escaping ProgressCallback) {
+        let operation = CompressionEngine(parent: self, control: control, options: options)
         intake.async {
             do {
-                // Freeze the selection once. A retry must still refer to the same archive.
-                let (sources, skipped) = try self.selection(for: job)
-                self.schedule(sources, skipped: skipped, mode: job.mode, input: nil,
-                              request: requestPassword, progress: onProgress)
+                try control.check()
+                onProgress(.scanning)
+                let (sources, skipped) = try operation.selection(for: job)
+                onProgress(.idle)
+                operation.schedule(sources, skipped: skipped, mode: job.mode, input: nil,
+                                   request: requestPassword, progress: onProgress)
             } catch {
-                onProgress(.failed(message: error.localizedDescription))
+                onProgress(control.cancelled ? .cancelled : .failed(message: error.localizedDescription))
             }
         }
     }
 
     private func schedule(_ sources: [Source], skipped: [String], mode: CompressionMode,
-                          input: PasswordInput?, request: PasswordRequest?, progress: @escaping ProgressCallback) {
-        let totalBytes = CompressionPolicy.saturatedSum(sources.map(\.bytes))
-        scheduler.submit(paths: sources.map { $0.url.path },
-                         exclusive: CompressionPolicy.isExclusive(mode: mode, totalBytes: totalBytes)) {
-            progress(.preparing)
+                          input: PasswordInput?, estimate: Int64? = nil, request: PasswordRequest?,
+                          progress: @escaping ProgressCallback) {
+        let size = CompressionPolicy.saturatedSum(sources.map(\.bytes))
+        var checked = Set<dev_t>()
+        let slow = sources.compactMap { source -> dev_t? in
+            guard checked.insert(source.stamp.id.device).inserted else { return nil }
+            let env = try? source.url.resourceValues(forKeys: [.volumeIsInternalKey, .volumeIsLocalKey])
+            return env?.volumeIsInternal == true && env?.volumeIsLocal == true ? nil : source.stamp.id.device
+        }
+        let exclusive = options.conserveEnergy || CompressionPolicy.isExclusive(mode: mode, totalBytes: size)
+            || (estimate ?? 0) >= CompressionPolicy.exclusiveJobBytes
+        let paths = sources.flatMap { [$0.url.path] + $0.parts.keys.map(\.path) }
+        scheduler.submit(paths: paths, devices: Set(slow), exclusive: exclusive, control: control,
+                         cancelled: { progress(.cancelled) }) {
             do {
+                try self.control.check()
+                progress(.preparing)
                 let tool = try SevenZipManager.resolvedExecutableURL()
                 guard mode == .extract else {
                     try self.compress(sources, deleting: mode == .trashSource, using: tool,
-                                      totalBytes: totalBytes, progress: progress)
+                                      totalBytes: size, progress: progress)
                     return
                 }
                 let stamp = try Stamp(tool)
@@ -95,24 +124,41 @@ final class CompressionEngine: Sendable {
                     throw CompressionEngineError.extractionFailed("等待密码期间引擎已更换，请重新解压。")
                 }
                 do {
-                    try self.extract(sources, skipped: skipped, using: tool, password: input?.value, progress: progress)
+                    if estimate == nil, sources.count == 1 {
+                        let source = sources[0]
+                        try self.validate(source)
+                        let listing = try self.runTool(tool, ["l", "-slt", "-ba"], [source.url.path],
+                            in: source.url.deletingLastPathComponent(), interactive: true,
+                            password: input?.value, failure: CompressionEngineError.extractionFailed, percent: { _ in })
+                        if listing.encrypted && input == nil { throw PasswordNeeded() }
+                        progress(.plan(bytes: listing.bytes, readback: false))
+                        progress(.idle)
+                        self.schedule(sources, skipped: skipped, mode: mode, input: input, estimate: listing.bytes,
+                                      request: request, progress: progress)
+                        return
+                    }
+                    try self.extract(sources, skipped: skipped, using: tool, password: input?.value,
+                                     estimate: estimate, progress: progress)
                 } catch is PasswordNeeded {
+                    try self.control.check()
                     guard let request else {
                         progress(.failed(message: "此压缩包需要解压密码。"))
                         return
                     }
-                    // Return the worker and path reservation while the user is typing.
                     progress(.waitingForPassword)
                     request(input != nil) { answer in
+                        guard !self.control.cancelled else { progress(.cancelled); return }
                         guard let answer else { progress(.skipped); return }
                         progress(.idle)
                         let response = PasswordInput(value: answer, engine: stamp)
-                        self.schedule(sources, skipped: skipped, mode: mode, input: response,
-                                      request: request, progress: progress)
+                        self.intake.async {
+                            self.schedule(sources, skipped: skipped, mode: mode, input: response,
+                                          request: request, progress: progress)
+                        }
                     }
                 }
             } catch {
-                progress(.failed(message: error.localizedDescription))
+                progress(self.control.cancelled ? .cancelled : .failed(message: error.localizedDescription))
             }
         }
     }
@@ -127,6 +173,7 @@ final class CompressionEngine: Sendable {
     private struct Stamp: Equatable {
         let id: Identity
         let mode: mode_t
+        let offline: Bool
         let size: off_t
         let mtime, mtimeNS, ctime, ctimeNS: Int
 
@@ -157,6 +204,7 @@ final class CompressionEngine: Sendable {
                 throw CompressionEngineError.invalidSelection("\(url.path)（\(String(cString: strerror(errno)))）")
             }
             id = Identity(device: info.st_dev, inode: info.st_ino)
+            offline = (info.st_flags & UInt32(SF_DATALESS)) != 0
             mode = info.st_mode
             size = info.st_size
             mtime = info.st_mtimespec.tv_sec
@@ -174,6 +222,45 @@ final class CompressionEngine: Sendable {
         let original: Manifest?
         /// Total logical bytes of the file, or of all regular files below a folder.
         let bytes: Int64
+        var parts: [URL: Stamp] = [:]
+    }
+
+    private func requireLocal(_ url: URL, _ stamp: Stamp) throws {
+        guard !stamp.offline else {
+            throw CompressionEngineError.invalidSelection("云端项目尚未下载。请在访达中选择「立即下载」后重试：\(url.path)")
+        }
+    }
+
+    private func volumes(_ url: URL) throws -> [URL: Stamp] {
+        guard let series = ArchiveName.series(url.lastPathComponent) else { return [:] }
+        let parent = url.deletingLastPathComponent()
+        var indexes = Set<Int>()
+        for name in try FileManager.default.contentsOfDirectory(atPath: parent.path) {
+            guard let item = ArchiveName.series(name), item.prefix == series.prefix, item.suffix == series.suffix,
+                  series.name(item.index) == name else { continue }
+            indexes.insert(item.index)
+        }
+        guard let end = indexes.max(), end <= 100_000 else {
+            throw CompressionEngineError.invalidSelection("分卷缺失或数量过多，请检查首卷。")
+        }
+        var parts = [URL: Stamp]()
+        for n in 1...end {
+            try control.check()
+            let name = series.name(n)
+            guard indexes.contains(n) else { throw CompressionEngineError.invalidSelection("缺少分卷：\(name)") }
+            let item = parent.appendingPathComponent(name, isDirectory: false)
+            let stamp = try Stamp(item)
+            try requireLocal(item, stamp)
+            guard stamp.isFile, stamp.size > 0 else { throw CompressionEngineError.invalidSelection("分卷无效：\(name)") }
+            parts[item] = stamp
+        }
+        return parts
+    }
+
+    private func validate(_ source: Source) throws {
+        guard try Stamp(source.url) == source.stamp, try volumes(source.url) == source.parts else {
+            throw CompressionEngineError.invalidSelection("压缩包或分卷已发生变化，请重新选择。")
+        }
     }
 
     private func selection(for job: CompressionJob) throws -> ([Source], [String]) {
@@ -182,26 +269,30 @@ final class CompressionEngine: Sendable {
         var sources: [Source] = []
         var skipped: [String] = []
         for path in job.itemPaths {
+            try control.check()
             guard path.hasPrefix("/"), !path.utf8.contains(0) else {
                 throw CompressionEngineError.invalidSelection(path)
             }
             let input = URL(fileURLWithPath: path, isDirectory: false).standardizedFileURL
-            if extracting && input.pathExtension.lowercased() != "7z" { continue }
+            if extracting && !ArchiveName.supports(input.lastPathComponent) { continue }
             let parent = input.deletingLastPathComponent().resolvingSymlinksInPath()
             let url = parent.appendingPathComponent(input.lastPathComponent, isDirectory: false)
             if extracting {
                 do {
+                    let parts = try volumes(url)
                     let stamp = try Stamp(url)
+                    try requireLocal(url, stamp)
                     guard stamp.isFile, seen.insert(stamp.id).inserted else {
                         throw CompressionEngineError.invalidSelection("不是普通文件或重复选择：\(path)")
                     }
-                    sources.append(Source(url: url, stamp: stamp, original: nil, bytes: Int64(stamp.size)))
+                    sources.append(Source(url: url, stamp: stamp, original: nil, bytes: Int64(stamp.size), parts: parts))
                 } catch {
                     skipped.append(error.localizedDescription)
                 }
                 continue
             }
             let stamp = try Stamp(url)
+            try requireLocal(url, stamp)
             guard url.path != "/", stamp.isFile || stamp.isFolder,
                   seen.insert(stamp.id).inserted else {
                 throw CompressionEngineError.invalidSelection("不能处理重复项目、链接或特殊路径：\(path)")
@@ -211,8 +302,10 @@ final class CompressionEngine: Sendable {
             }
             // Walking the manifest once here both validates the folder before scheduling
             // and measures its size for large-job scheduling and readback space planning.
-            let bytes = stamp.isFile ? Int64(stamp.size) : logicalBytes(of: try manifest(at: url))
-            sources.append(Source(url: url, stamp: stamp, original: nil, bytes: bytes))
+            let tree = stamp.isFile ? ["": stamp] : try manifest(at: url)
+            guard tree[""] == stamp else { throw changed(url) }
+            let bytes = logicalBytes(of: tree)
+            sources.append(Source(url: url, stamp: stamp, original: job.mode == .trashSource ? tree : nil, bytes: bytes))
         }
         if sources.isEmpty && !skipped.isEmpty {
             throw CompressionEngineError.extractionFailed(skipped.joined(separator: "\n"))
@@ -235,13 +328,7 @@ final class CompressionEngine: Sendable {
                 }
             }
         }
-        guard job.mode == .trashSource else { return (sources, skipped) }
-        let recorded = try sources.map { source in
-            let original = try manifest(at: source.url)
-            guard original[""] == source.stamp else { throw changed(source.url) }
-            return Source(url: source.url, stamp: source.stamp, original: original, bytes: source.bytes)
-        }
-        return (recorded, skipped)
+        return (sources, skipped)
     }
 
     private func logicalBytes(of manifest: Manifest) -> Int64 {
@@ -254,22 +341,36 @@ final class CompressionEngine: Sendable {
 
     /// Walk real directories only. Relative, internal links are allowed for application
     /// bundles; external or absolute links and special files are never sent to the tool.
-    private func manifest(at root: URL) throws -> Manifest {
+    // Treat only a regular Finder database as metadata, never a directory, link
+    // or an arbitrary user file sharing the name. Never remove anything in the source.
+    private func finderDatabase(_ url: URL) -> Bool {
+        let fd = open(url.path, O_RDONLY | O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC)
+        guard fd >= 0 else { return false }
+        defer { close(fd) }
+        var header = [UInt8](repeating: 0, count: 8)
+        return read(fd, &header, 8) == 8 && header == [0,0,0,1,66,117,100,49]
+    }
+
+    private func manifest(at root: URL, cleanStaged: Bool = false, preserveMetadata: Bool = false) throws -> Manifest {
         let fm = FileManager.default
         let rootStamp = try Stamp(root)
         var result: Manifest = [:]
         var pending: [(URL, String)] = [(root, "")]
         while let (item, key) = pending.popLast() {
+            try control.check()
             let stamp = try Stamp(item)
+            try requireLocal(item, stamp)
+            if !preserveMetadata, !key.isEmpty, stamp.isFile, item.lastPathComponent == ".DS_Store",
+               finderDatabase(item) {
+                if cleanStaged { try fm.removeItem(at: item) }
+                continue
+            }
             guard stamp.id.device == rootStamp.id.device, result[key] == nil else {
                 throw CompressionEngineError.invalidSelection("发现挂载点或重名路径：\(item.path)")
             }
             result[key] = stamp
             if stamp.isFolder {
                 for name in try fm.contentsOfDirectory(atPath: item.path) {
-                    // Finder view metadata, not user content. It can appear or be rewritten
-                    // at any time while a folder is open in a Finder window.
-                    if name == ".DS_Store" { continue }
                     let child = item.appendingPathComponent(name, isDirectory: false)
                     pending.append((child, key.isEmpty ? name : "\(key)/\(name)"))
                 }
@@ -295,6 +396,7 @@ final class CompressionEngine: Sendable {
         let to = try manifest(at: copy)
         guard expected == nil || expected == from, from.count == to.count else { throw changed(original) }
         for (key, stamp) in from {
+            try control.check()
             let a = key.isEmpty ? original : original.appendingPathComponent(key, isDirectory: false)
             let b = key.isEmpty ? copy : copy.appendingPathComponent(key, isDirectory: false)
             guard let other = to[key], other.mode & S_IFMT == stamp.mode & S_IFMT else { throw changed(a) }
@@ -317,9 +419,13 @@ final class CompressionEngine: Sendable {
         try FileManager.default.createDirectory(at: root, withIntermediateDirectories: false,
                                                attributes: [.posixPermissions: 0o700])
         let id = try Stamp(root).id
+        let receipt = options.journal.flatMap { WorkspaceLease(root)?.record(in: $0) }
         defer {
             if (try? Stamp(root).id) == id {
-                try? FileManager.default.removeItem(at: root)
+                do {
+                    try FileManager.default.removeItem(at: root)
+                    if let receipt { try? FileManager.default.removeItem(at: receipt) }
+                } catch { /* Keep the receipt for next launch. */ }
             }
         }
         return try body(root)
@@ -330,6 +436,16 @@ final class CompressionEngine: Sendable {
         try FileManager.default.createDirectory(at: url, withIntermediateDirectories: false,
                                                attributes: [.posixPermissions: 0o700])
         return url
+    }
+
+    private static func fit(_ stem: String, ending: String) -> String {
+        guard stem.utf8.count + ending.utf8.count > 255 else { return stem + ending }
+        var result = ""
+        for character in stem {
+            guard result.utf8.count + String(character).utf8.count + ending.utf8.count <= 255 else { break }
+            result.append(character)
+        }
+        return (result.isEmpty ? "_" : result) + ending
     }
 
     private struct Name {
@@ -345,32 +461,42 @@ final class CompressionEngine: Sendable {
         }
 
         func numbered(_ index: Int) -> String {
-            index == 1 ? stem + suffix : "\(stem) \(index)\(suffix)"
+            index == 1 ? stem + suffix : CompressionEngine.fit(stem, ending: " \(index)" + suffix)
         }
     }
 
     /// Never check-then-remove a final path. A competing writer or dangling symlink
-    /// wins the name and we retry. Unsupported exclusive rename fails closed.
+    /// wins the name and we retry. Use exclusive operations only.
     private func publish(_ item: URL, as name: String, in directory: URL) throws -> URL {
         let desired = directory.appendingPathComponent(name, isDirectory: false)
-        let parts = Name(desired, isFolder: try Stamp(item).isFolder)
+        let stamp = try Stamp(item)
+        let parts = Name(desired, isFolder: stamp.isFolder)
         for index in 1...100_000 {
             let destination = directory.appendingPathComponent(parts.numbered(index), isDirectory: false)
             if renamex_np(item.path, destination.path, UInt32(RENAME_EXCL)) == 0 { return destination }
-            let code = errno
+            var code = errno
+            // link(2) is also exclusive. Leave the staged name for workspace cleanup.
+            if stamp.isFile && (code == ENOTSUP || code == EINVAL) {
+                if link(item.path, destination.path) == 0 { return destination }
+                code = errno
+            }
             if code == EEXIST || code == ENOTEMPTY { continue }
+            if code == ENOTSUP || code == EINVAL {
+                throw CompressionEngineError.invalidSelection("此磁盘无法安全保存该项目，请移至本机磁盘后重试。")
+            }
             throw NSError(domain: NSPOSIXErrorDomain, code: Int(code), userInfo: [NSFilePathErrorKey: destination.path])
         }
         throw CompressionEngineError.invalidSelection("同名项目过多：\(desired.path)")
     }
 
-    private func stage(_ sources: [Source], in input: URL) throws -> (copies: [URL], hasLinks: Bool) {
+    private func stage(_ sources: [Source], in input: URL) throws -> (copies: [URL], hasLinks: Bool, level: Int) {
         let folder = sources.count == 1 ? input : try makeDirectory(AppConstants.archiveFolderName, in: input)
         var names = Set<String>()
         var hasLinks = false
+        var candidates = [URL]()
         let copies = try sources.map { source in
             guard try Stamp(source.url) == source.stamp else { throw changed(source.url) }
-            if source.original == nil && source.stamp.isFolder { _ = try manifest(at: source.url) }
+            try control.check()
             let name = Name(source.url, isFolder: source.stamp.isFolder)
             var index = 1
             var target: URL
@@ -392,11 +518,17 @@ final class CompressionEngine: Sendable {
                     "整理待压缩内容时空间不足。此磁盘无法使用写时复制克隆，暂存需要与源文件等量的额外空间。请释放空间后重试。"
                 )
             }
-            let staged = try manifest(at: target)
+            let staged = try manifest(at: target, cleanStaged: true)
             if staged.values.contains(where: { $0.isLink }) { hasLinks = true }
+            if options.packing == .smart && !hasLinks && candidates.count <= 512 {
+                for (relative, stamp) in staged where stamp.isFile {
+                    candidates.append(relative.isEmpty ? target : target.appendingPathComponent(relative, isDirectory: false))
+                    if candidates.count > 512 { break }
+                }
+            }
             return target
         }
-        return (copies, hasLinks)
+        return (copies, hasLinks, options.packing.level(files: hasLinks ? [] : candidates))
     }
 
     // MARK: - Compression
@@ -408,28 +540,31 @@ final class CompressionEngine: Sendable {
         let multiple = sources.count > 1
         let targetName = multiple ? AppConstants.archiveFolderName : first.url.lastPathComponent
         let stem = multiple ? targetName : Name(first.url, isFolder: first.stamp.isFolder).stem
-        let archiveName = stem + ".7z"
+        let split = options.splitMiB > 0
+        let archiveName = Self.fit(stem, ending: split ? ".7z.001" : ".7z")
+        let base = split ? String(archiveName.dropLast(4)) : archiveName
+        progress(.plan(bytes: totalBytes, readback: deleting))
 
         let publishedName = try inWorkspace(in: directory) { root in
             progress(.staging(detail: "正在整理 \(sources.count) 个项目…"))
             let input = try makeDirectory("input", in: root)
-            let (staged, hasLinks) = try stage(sources, in: input)
+            let (staged, hasLinks, level) = try stage(sources, in: input)
             let checkReadback = deleting || hasLinks
-            let temporary = root.appendingPathComponent("pending.7z", isDirectory: false)
-
+            let destination = split ? try makeDirectory("parts", in: root) : root
+            let temporary = destination.appendingPathComponent(split ? archiveName : "pending.7z", isDirectory: false)
+            let out = split ? destination.appendingPathComponent(base, isDirectory: false) : temporary
+            progress(.plan(bytes: totalBytes, readback: checkReadback))
             progress(.compressing(progress: 0, detail: archiveName))
-            let threads = CompressionPolicy.threadCount(totalBytes: totalBytes)
-            var compressOptions = ["a", "-t7z", "-mx=5", "-mmt=\(threads)", "-snl"]
-            if sources.contains(where: { $0.stamp.isFolder }) {
-                // Finder's view metadata is excluded from folder archives; it is recreated
-                // automatically and must not make a running compression look "changed".
-                // -spd disables wildcard expansion, so exclude the literal name recursively.
-                compressOptions.append("-xr!.DS_Store")
-            }
-            try runTool(tool, compressOptions, [temporary.path, targetName],
+            let limit = CompressionPolicy.threadCount(totalBytes: totalBytes)
+            let threadCap = MemoryPressure.shared.constrained ? 1 : (options.conserveEnergy || level == 7 ? 2 : limit)
+            let threads = min(limit, threadCap)
+            var compressOptions = ["a", "-t7z", "-mx=\(level)", "-mmt=\(threads)", "-snl"]
+            if split { compressOptions.append("-v\(options.splitMiB)m") }
+            try runTool(tool, compressOptions, [out.path, targetName],
                         in: input, failure: CompressionEngineError.compressionFailed) {
                 progress(.compressing(progress: $0, detail: archiveName))
             }
+            let components = split ? try volumes(temporary) : [:]
             let compressed = try Stamp(temporary)
             guard compressed.isFile, compressed.size > 0 else {
                 throw CompressionEngineError.compressionFailed("未生成有效的压缩包")
@@ -473,11 +608,23 @@ final class CompressionEngine: Sendable {
                     try compare(source.url, with: copy, expected: source.original)
                 }
             }
-            guard try Stamp(temporary) == compressed else { throw changed(temporary) }
-            let archive = try publish(temporary, as: archiveName, in: directory)
+            guard try Stamp(temporary) == compressed, try (!split || volumes(temporary) == components) else {
+                throw changed(temporary)
+            }
+            try control.commit()
+            progress(.finishing)
+            // A directory gives a set of split volumes one atomic publication point.
+            let archive = try publish(split ? destination : temporary,
+                                      as: split ? Self.fit(stem, ending: " 分卷") : archiveName, in: directory)
+            let outputSize = split ? logicalBytes(of: Dictionary(uniqueKeysWithValues: components.map { ($0.key.path, $0.value) })) : Int64(compressed.size)
+            progress(.outputs(paths: [archive.path], bytes: outputSize))
             if deleting {
                 progress(.trashing(detail: "正在移至废纸篓…"))
-                try moveToTrash(sources, archive: archive, compressed: compressed)
+                let lead = split ? archive.appendingPathComponent(archiveName) : archive
+                let expected = Dictionary(uniqueKeysWithValues: components.map {
+                    (archive.appendingPathComponent($0.key.lastPathComponent, isDirectory: false), $0.value)
+                })
+                try moveToTrash(sources, archive: lead, compressed: compressed, parts: expected)
             }
             return archive.lastPathComponent
         }
@@ -491,12 +638,12 @@ final class CompressionEngine: Sendable {
             .volumeAvailableCapacityForImportantUsageKey,
             .volumeAvailableCapacityKey
         ]) else { return nil }
-        if let important = values.volumeAvailableCapacityForImportantUsage { return important }
-        if let basic = values.volumeAvailableCapacity { return Int64(basic) }
-        return nil
+        let available = [values.volumeAvailableCapacityForImportantUsage, values.volumeAvailableCapacity.map(Int64.init)].compactMap { $0 }
+        if let usable = available.filter({ $0 > 0 }).min() { return usable }
+        return available.contains(0) ? 0 : nil
     }
 
-    private func moveToTrash(_ sources: [Source], archive: URL, compressed: Stamp) throws {
+    private func moveToTrash(_ sources: [Source], archive: URL, compressed: Stamp, parts: [URL: Stamp]) throws {
         let published = try Stamp(archive)
         // A rename changes ctime, but must not change the file or its contents.
         guard published.id == compressed.id, published.size == compressed.size,
@@ -509,7 +656,7 @@ final class CompressionEngine: Sendable {
         var moved: [String] = []
         for (index, source) in sources.enumerated() {
             do {
-                guard try manifest(at: source.url) == source.original, try Stamp(archive) == published else {
+                guard try manifest(at: source.url) == source.original, try Stamp(archive) == published, try volumes(archive) == parts else {
                     throw CompressionEngineError.invalidSelection("源文件或压缩包已发生变化")
                 }
                 let destination = try trash(source.url)
@@ -528,7 +675,7 @@ final class CompressionEngine: Sendable {
 
     // MARK: - Extraction
 
-    private func extract(_ archives: [Source], skipped: [String], using tool: URL, password: String?, progress: ProgressCallback) throws {
+    private func extract(_ archives: [Source], skipped: [String], using tool: URL, password: String?, estimate: Int64?, progress: ProgressCallback) throws {
         var finished = 0
         var failures = skipped
         var lastName = archives[0].url.lastPathComponent
@@ -537,8 +684,12 @@ final class CompressionEngine: Sendable {
             let parent = archive.deletingLastPathComponent()
             var published: [String] = []
             do {
-                guard try Stamp(archive) == source.stamp else {
-                    throw CompressionEngineError.invalidSelection("压缩包已发生变化")
+                try validate(source)
+                if let bytes = estimate, bytes > 0, let free = availableSpace(parent) {
+                    let need = CompressionPolicy.saturatedSum([bytes, min(64 * 1024 * 1024, bytes / 100 + 65536)])
+                    guard free >= need else {
+                        throw CompressionEngineError.insufficientSpace("解压预计需要 \(ByteCountFormatter.string(fromByteCount: need, countStyle: .file))，当前可用 \(ByteCountFormatter.string(fromByteCount: free, countStyle: .file))。")
+                    }
                 }
                 try inWorkspace(in: parent) { root in
                     progress(.extracting(progress: 0, detail: archive.lastPathComponent))
@@ -546,26 +697,31 @@ final class CompressionEngine: Sendable {
                                password: password, failure: CompressionEngineError.extractionFailed) {
                         progress(.extracting(progress: $0, detail: archive.lastPathComponent))
                     }
-                    guard try Stamp(archive) == source.stamp else {
-                        throw CompressionEngineError.invalidSelection("压缩包已发生变化")
-                    }
+                    try validate(source)
                     let items = try FileManager.default.contentsOfDirectory(at: root, includingPropertiesForKeys: nil)
                     guard !items.isEmpty else {
                         throw CompressionEngineError.extractionFailed("空压缩包")
                     }
                     // Moving a root item can rename it. Links must remain inside their
                     // own root item even if another top-level item gets a new name.
-                    for item in items { _ = try manifest(at: item) }
+                    for item in items { _ = try manifest(at: item, preserveMetadata: true) }
+                    try control.commit()
+                    progress(.finishing)
                     for item in items {
                         let result = try publish(item, as: item.lastPathComponent, in: parent)
                         published.append(result.path)
                         if items.count == 1 { lastName = result.lastPathComponent }
                     }
                 }
+                progress(.outputs(paths: published, bytes: estimate ?? 0))
                 finished += 1
             } catch is PasswordNeeded {
                 throw PasswordNeeded()
             } catch {
+                if control.cancelled { throw CancellationError() }
+                // Keep already published results. Never move them back or delete
+                // something another process might have opened or replaced.
+                if !published.isEmpty { progress(.outputs(paths: published, bytes: 0)) }
                 let partial = published.isEmpty ? "" : "\n已经解出：\(published.joined(separator: "\n"))"
                 failures.append("\(archive.path)：\(error.localizedDescription)\(partial)")
             }
@@ -588,11 +744,16 @@ final class CompressionEngine: Sendable {
 
     /// One combined pipe is drained synchronously on the engine's worker queue. No
     /// callbacks from an earlier process can outlive its final status or the next job.
+    @discardableResult
     private func runTool(_ tool: URL, _ options: [String], _ paths: [String], in directory: URL,
-                         interactive: Bool = false, password: String? = nil, failure: Failure, percent: (Double) -> Void) throws {
+                         interactive: Bool = false, password: String? = nil, failure: Failure, percent: (Double) -> Void) throws -> ArchiveListing {
+        try control.check()
+        let listing = options.first == "l"
+        var metadata = ArchiveListing()
+        let parentID = try Stamp(directory).id
         let child = Process()
         child.executableURL = tool
-        child.arguments = options + [interactive ? "-bso1" : "-bso0", "-bsp1", "-spd", "-y", "--"] + paths
+        child.arguments = options + [interactive ? "-bso1" : "-bso0", listing ? "-bsp0" : "-bsp1", "-spd", "-y", "--"] + paths
         child.currentDirectoryURL = directory
         if let password {
             guard interactive, Self.acceptsPassword(password) else {
@@ -620,9 +781,36 @@ final class CompressionEngine: Sendable {
         var prompted = false
         var rejected = false
         let handle = pipe.fileHandleForReading
-        while true {
-            let data = handle.availableData
-            guard !data.isEmpty else { break }
+        var descriptor = pollfd(fd: handle.fileDescriptor, events: Int16(POLLIN), revents: 0)
+        var buffer = [UInt8](repeating: 0, count: 65536)
+        var lastCheck = Date()
+        var eof = false
+        defer {
+            if child.isRunning {
+                child.terminate()
+                for _ in 0..<10 where child.isRunning { Thread.sleep(forTimeInterval: 0.05) }
+                if child.isRunning { kill(child.processIdentifier, SIGKILL) }
+                child.waitUntilExit()
+            }
+        }
+        while !eof || child.isRunning {
+            try control.check()
+            if Date().timeIntervalSince(lastCheck) >= 3 {
+                guard (try? Stamp(directory).id) == parentID else {
+                    throw failure("工作目录不可用，请检查移动磁盘或网络连接。")
+                }
+                lastCheck = Date()
+            }
+            if eof { Thread.sleep(forTimeInterval: 0.04); continue }
+            let ready = poll(&descriptor, 1, 200)
+            if ready == 0 || (ready < 0 && errno == EINTR) { continue }
+            guard ready > 0 else { throw failure("读取引擎输出失败。") }
+            let count = read(handle.fileDescriptor, &buffer, buffer.count)
+            if count < 0 && errno == EINTR { continue }
+            guard count >= 0 else { throw failure("读取引擎输出失败。") }
+            if count == 0 { eof = true; continue }
+            let data = Data(buffer.prefix(count))
+            if listing { try metadata.feed(data) }
             tail.append(data)
             if tail.count > 8192 { tail.removeFirst(tail.count - 8192) }
             let chunk = carry + String(decoding: data, as: UTF8.self)
@@ -630,9 +818,10 @@ final class CompressionEngine: Sendable {
                 if chunk.contains("\nEnter password:") || chunk.contains("\nEnter password (will not be echoed):") {
                     prompted = true
                 }
-                if chunk.contains("Wrong password?") { rejected = true }
+                if chunk.localizedCaseInsensitiveContains("Wrong password") { rejected = true }
             }
             carry = String(chunk.suffix(40))
+            if listing { continue }
             let range = NSRange(chunk.startIndex..<chunk.endIndex, in: chunk)
             if let match = pattern.matches(in: chunk, range: range).last,
                let number = Range(match.range(at: 1), in: chunk),
@@ -647,6 +836,17 @@ final class CompressionEngine: Sendable {
                (password == nil && child.terminationStatus == 255) ||
                (password != nil && child.terminationStatus == 2 && rejected) {
                 throw PasswordNeeded()
+            }
+            let diagnostics = String(decoding: tail, as: UTF8.self)
+            if diagnostics.localizedCaseInsensitiveContains("No space left on device") ||
+               diagnostics.localizedCaseInsensitiveContains("not enough space") {
+                throw CompressionEngineError.insufficientSpace("请释放空间后重试。")
+            }
+            if let file = paths.first, let series = ArchiveName.series((file as NSString).lastPathComponent),
+               diagnostics.localizedCaseInsensitiveContains("unexpected end") ||
+               diagnostics.localizedCaseInsensitiveContains("missing volume") {
+                let count = (try? volumes(URL(fileURLWithPath: file, isDirectory: false)).count) ?? 0
+                throw failure("分卷不完整或已损坏，请确认是否缺少 \(series.name(count + 1))，并检查已下载的各卷。")
             }
             // Do not forward diagnostics from a password-bearing invocation.
             if password != nil {
@@ -663,6 +863,8 @@ final class CompressionEngine: Sendable {
             }
             throw failure(error.isEmpty ? "退出码 \(child.terminationStatus)" : error)
         }
+        metadata.parse()
+        return metadata
     }
 }
 
@@ -672,10 +874,13 @@ private final class JobScheduler: @unchecked Sendable {
     private struct Request: Sendable {
         let paths: [String]
         let exclusive: Bool
+        let devices: Set<dev_t>
+        let control: JobControl
+        let cancelled: @Sendable () -> Void
         let execute: @Sendable () -> Void
 
         func conflicts(with other: Request) -> Bool {
-            if exclusive || other.exclusive { return true }
+            if exclusive || other.exclusive || !devices.isDisjoint(with: other.devices) { return true }
             var a = 0, b = 0
             while a < paths.count && b < other.paths.count {
                 let left = paths[a], right = other.paths[b]
@@ -689,29 +894,43 @@ private final class JobScheduler: @unchecked Sendable {
     private let admission = DispatchQueue(label: "com.local.sevenzmounter.admission", qos: .userInitiated)
     private let workers = DispatchQueue(label: "com.local.sevenzmounter.workers", qos: .userInitiated, attributes: .concurrent)
     private var active = [UUID: Request]()
-    private var pending = [Request?]()
-    private var head = 0
+    private var pending = [Request]()
+    private var bypasses = 0
 
-    func submit(paths: [String], exclusive: Bool, execute: @escaping @Sendable () -> Void) {
+    func submit(paths: [String], devices: Set<dev_t>, exclusive: Bool, control: JobControl,
+                cancelled: @escaping @Sendable () -> Void, execute: @escaping @Sendable () -> Void) {
         let normalized = paths.map { $0.precomposedStringWithCanonicalMapping.lowercased() + "/" }.sorted()
-        let request = Request(paths: normalized, exclusive: exclusive, execute: execute)
+        let request = Request(paths: normalized, exclusive: exclusive, devices: devices,
+                              control: control, cancelled: cancelled, execute: execute)
         admission.async {
             self.pending.append(request)
+            control.onCancel { [weak self, weak control] in
+                guard let owner = self, let token = control else { return }
+                owner.admission.async {
+                    if let i = owner.pending.firstIndex(where: { $0.control === token }) {
+                        owner.pending.remove(at: i).cancelled()
+                        owner.startNext()
+                    }
+                }
+            }
             self.startNext()
         }
     }
 
     private func startNext() {
         dispatchPrecondition(condition: .onQueue(admission))
-        while active.count < 2 && head < pending.count {
-            guard let request = pending[head] else { head += 1; continue }
-            if active.values.contains(where: { $0.conflicts(with: request) }) { return }
-            pending[head] = nil // Release captured credentials without waiting for queue compaction.
-            head += 1
-            if head == pending.count || (head >= 128 && head * 2 >= pending.count) {
-                pending.removeFirst(head)
-                head = 0
+        let pressure = ProcessInfo.processInfo.thermalState
+        let slots = MemoryPressure.shared.constrained || pressure == .serious || pressure == .critical || ProcessInfo.processInfo.physicalMemory < (6 << 30) ? 1 : 2
+        while active.count < slots && !pending.isEmpty {
+            var index = 0
+            while active.values.contains(where: { $0.conflicts(with: pending[index]) }) ||
+                  pending.prefix(index).contains(where: { $0.conflicts(with: pending[index]) }) {
+                if pending[index].exclusive || bypasses >= 3 || index >= 15 || index + 1 == pending.count { return }
+                index += 1
             }
+            bypasses = index == 0 ? 0 : bypasses + 1
+            let request = pending.remove(at: index)
+            request.control.onCancel(nil)
             let token = UUID()
             active[token] = request
             workers.async {

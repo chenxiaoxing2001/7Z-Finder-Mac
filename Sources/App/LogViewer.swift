@@ -18,12 +18,19 @@ final class LogViewerModel: ObservableObject {
         reload()
     }
 
-    var hasLog: Bool { log.summary().bytes > 0 }
+    @Published private(set) var hasLog = false
+    private var generation = 0
 
     func reload() {
-        let recent = log.recentText()
-        text = recent.isEmpty ? "暂无日志记录。\n\n压缩、解压完成或失败后，这里会自动留下记录。" : recent
-        summary = log.summaryText()
+        generation += 1
+        let token = generation
+        Task { [weak self, log] in
+            let (recent, count) = await Task.detached { (log.recentText(), log.summary()) }.value
+            guard let self, token == self.generation else { return }
+            text = recent.isEmpty ? "暂无日志记录。\n\n压缩、解压完成或失败后，这里会自动留下记录。" : recent
+            summary = AppLog.describe(count)
+            hasLog = count.bytes > 0
+        }
     }
 
     func revealInFinder() {

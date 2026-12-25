@@ -24,6 +24,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSWind
         panel.showPrompt()
     }
     private var jobs = JobTracker()
+    private var controls = [String: JobControl]()
+    private var starts = [String: Date]()
+    private var sizes = [String: Int64]()
+    private var results = [String: ([String], Int64)]()
     private var openedByJob = false
     private var quitWhenDone = false
     private var pendingSettingsShow: DispatchWorkItem?
@@ -34,6 +38,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSWind
     func applicationDidFinishLaunching(_ notification: Notification) {
         setupMainMenu()
         ConfigStore.ensureDirectories()
+        DispatchQueue.global(qos: .utility).async { WorkspaceLease.recover(in: WorkspaceLease.directory) }
+        hudController.cancel = { [weak self] id in
+            if self?.controls[id]?.cancel() == true { self?.hudController.stopping(id) }
+        }
         hudController.onIdle = { [weak self] in self?.showResults() }
         updateStatusItemVisibility()
         refreshExtensionStatus()
@@ -79,7 +87,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSWind
                     failures.append(error.localizedDescription)
                     AppLog.shared.error("任务", "无法接收访达任务", detail: "错误：\(error.localizedDescription)")
                 }
-            } else if url.isFileURL, !url.hasDirectoryPath, url.pathExtension.lowercased() == "7z" {
+            } else if url.isFileURL, !url.hasDirectoryPath, ArchiveName.supports(url.lastPathComponent) {
                 archives.append(url.standardizedFileURL.path)
             }
         }
@@ -229,8 +237,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSWind
         为 macOS 访达一级右键菜单挂载 7-Zip 快速压缩功能：
         • 压缩到.7z：单文件夹直压；散落或混合文件自动打包至「归档.7z」
         • 压缩到.7z并删除：压缩并校验完整性后，自动将源文件移至废纸篓
-        • 解压.7z / 双击 .7z：自动解压到压缩包所在文件夹，同名项自动编号，不覆盖已有内容
-        • 加密 .7z 可输入密码、重试、跳过或在本批复用密码
+        • 解压 7z、7z 分卷和 RAR：自动解压到压缩包所在文件夹，同名项自动编号，不覆盖已有内容
+        • 加密包可输入密码、重试、跳过或在本批复用密码
         • 支持多层中文路径、本地 .xz 候选包识别与确认安装、多屏幕半透明胶囊进度条与深浅色自适应。
         """
         alert.alertStyle = .informational
@@ -308,9 +316,11 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSWind
     private func submit(_ job: CompressionJob) {
         guard jobs.begin(job.id) else { return }
         hudController.enqueue(job)
-        compressionEngine.run(job: job, requestPassword: { [weak self] rejected, reply in
+        let control = JobControl()
+        controls[job.id] = control
+        compressionEngine.run(job: job, options: JobOptions.current(), control: control, requestPassword: { [weak self] rejected, reply in
             DispatchQueue.main.async { [weak self] in
-                guard let self else { reply(nil); return }
+                guard let self, !control.cancelled else { reply(nil); return }
                 self.passwords.request(job, rejected: rejected, reply: reply)
             }
         }) { [weak self] phase in
@@ -323,12 +333,23 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSWind
     private func consume(_ phase: CompressionHUDPhase, job: CompressionJob) {
         guard jobs.accept(phase, for: job.id) else { return }
         if case let .failed(message) = phase { failures.append("\(job.itemPaths.first ?? "")\n\(message)") }
-        log(phase, job: job)
+        switch phase {
+        case .plan(let total, _): sizes[job.id] = total
+        case .outputs(let paths, let bytes): results[job.id] = (paths, bytes)
+        case .preparing: if starts[job.id] == nil { starts[job.id] = Date() }
+        case .completed, .skipped, .cancelled, .failed:
+            log(phase, job: job)
+            controls[job.id] = nil
+            starts[job.id] = nil
+            sizes[job.id] = nil
+            results[job.id] = nil
+        default: break
+        }
         hudController.update(id: job.id, phase: phase)
         if job.mode == .extract {
             switch phase {
             case .completed: passwords.finish(job.id, success: true)
-            case .failed, .skipped: passwords.finish(job.id, success: false)
+            case .failed, .skipped, .cancelled: passwords.finish(job.id, success: false)
             default: break
             }
         }
@@ -347,6 +368,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSWind
             AppLog.shared.info(category, "\(name) 完成", detail: logDetail(job: job, result: result))
         case .failed(let message):
             AppLog.shared.error(category, "\(name) 失败", detail: logDetail(job: job, result: "错误：\(message)"))
+        case .cancelled:
+            AppLog.shared.info(category, "\(name) 已取消", detail: logDetail(job: job, result: "用户取消此项任务"))
         case .skipped:
             AppLog.shared.warning(category, "\(name) 已跳过", detail: logDetail(job: job, result: "原因：未提供密码，已跳过"))
         default:
@@ -361,9 +384,21 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSWind
     }
 
     private func logDetail(job: CompressionJob, result: String) -> String {
-        var lines = ["操作：\(job.mode.displayTitle)", "任务：\(job.id)", "来源："]
-        lines.append(contentsOf: job.itemPaths.map { "- \($0)" })
-        lines.append("结果：\(result)")
+        var lines = ["结果：\(result)", "操作：\(job.mode.displayTitle)", "任务：\(job.id)"]
+        if UserDefaults.standard.bool(forKey: "logMetrics"), let start = starts[job.id] {
+            let elapsed = max(Date().timeIntervalSince(start), 0.001)
+            lines.append(String(format: "任务耗时 %.2f 秒", elapsed))
+            if let total = sizes[job.id], total > 0, let output = results[job.id] {
+                lines.append(String(format: "全程平均 %.2f MiB/s", Double(total) / elapsed / 1048576))
+                if job.mode != .extract {
+                    lines.append(String(format: "压缩后占原大小 %.1f%%", Double(output.1) / Double(total) * 100))
+                }
+            }
+        }
+        if let paths = results[job.id]?.0 { lines.append(contentsOf: paths.prefix(8).map { "保存到：\($0)" }) }
+        lines.append("来源（\(job.itemPaths.count) 项）")
+        lines.append(contentsOf: job.itemPaths.prefix(128).map { "- \($0)" })
+        if job.itemPaths.count > 128 { lines.append("其余路径已省略") }
         return lines.joined(separator: "\n")
     }
 

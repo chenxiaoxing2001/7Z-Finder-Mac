@@ -4,9 +4,10 @@ import CoreGraphics
 extension CompressionJob {
     // Each archive extracts independently. Multiple inputs to compression form one archive.
     var independentTasks: [CompressionJob] {
-        guard mode == .extract, itemPaths.count > 1 else { return [self] }
+        guard mode == .extract else { return [self] }
+        if itemPaths.count == 1, ArchiveName.firstPath(itemPaths[0]) == itemPaths[0] { return [self] }
         var seen = Set<String>()
-        return itemPaths.filter { seen.insert($0).inserted }.map {
+        return itemPaths.map(ArchiveName.firstPath).filter { seen.insert($0).inserted }.map {
             CompressionJob(mode: .extract, itemPaths: [$0], clickPoint: clickPoint)
         }
     }
@@ -19,6 +20,76 @@ struct ProgressEntry: Identifiable, Equatable {
     let mode: CompressionMode
     var phase: CompressionHUDPhase = .idle
 
+    var total: Int64 = 0
+    var readback = false
+    var outputs = [String]()
+    var lastUpdate = Date()
+    var started: Date?
+    var speed: Double?
+    var stopping = false
+    private var sample: (Date, Double)? {
+        get { sampleDate.map { ($0, sampleValue) } }
+        set { sampleDate = newValue?.0; sampleValue = newValue?.1 ?? 0 }
+    }
+    private var sampleDate: Date?
+    private var sampleValue = 0.0
+
+    mutating func receive(_ event: CompressionHUDPhase) {
+        switch event {
+        case .plan(let bytes, let verify): total = bytes; readback = verify; return
+        case .outputs(let paths, _): outputs = paths; return
+        default: break
+        }
+        let now = Date()
+        let old = stage
+        phase = event
+        lastUpdate = now
+        if old != stage { sample = nil; speed = nil }
+        if case .preparing = event, started == nil { started = now }
+        if let fraction = dataFraction, total > 0 {
+            if let (time, previous) = sample {
+                let duration = now.timeIntervalSince(time)
+                if duration > 0.25 && fraction > previous {
+                    let current = (fraction - previous) * Double(total) / duration
+                    speed = speed.map { 0.6 * $0 + 0.4 * current } ?? current
+                    sample = (now, fraction)
+                }
+            } else { sample = (now, fraction) }
+        }
+    }
+
+    var cancellable: Bool {
+        if stopping || finished || phase == .waitingForPassword || phase == .finishing { return false }
+        if case .trashing = phase { return false }
+        return true
+    }
+
+    private var dataFraction: Double? {
+        switch phase {
+        case .compressing(let f, _), .extracting(let f, _): return min(1, max(0, f))
+        default: return nil
+        }
+    }
+
+    func status(at now: Date) -> String? {
+        if stopping && !finished { return "正在安全停止…" }
+        if !finished && !waiting && now.timeIntervalSince(lastUpdate) > 90 {
+            return "仍在\(stage) · 暂无新进度，请检查磁盘或网络"
+        }
+        guard let fraction = dataFraction, total > 0 else { return nil }
+        func size(_ n: Int64) -> String { ByteCountFormatter.string(fromByteCount: n, countStyle: .file) }
+        var parts = ["约 \(size(fraction >= 1 ? total : Int64(Double(total) * fraction))) / \(size(total))"]
+        if let speed, speed > 0, speed < Double(Int64.max), now.timeIntervalSince(lastUpdate) < 10 {
+            parts.append(size(Int64(speed)) + "/s")
+            let seconds = Double(total) * (1 - fraction) / speed
+            if seconds < 864000 {
+                let time = Int(ceil(seconds))
+                parts.append(time < 60 ? "本阶段约 \(time) 秒" : "本阶段约 \(time / 60) 分 \(time % 60) 秒")
+            }
+        }
+        return parts.joined(separator: " · ")
+    }
+
     init(_ job: CompressionJob) {
         id = job.id
         mode = job.mode
@@ -28,7 +99,7 @@ struct ProgressEntry: Identifiable, Equatable {
 
     var finished: Bool {
         switch phase {
-        case .completed, .failed, .skipped: return true
+        case .completed, .failed, .skipped, .cancelled: return true
         default: return false
         }
     }
@@ -40,6 +111,10 @@ struct ProgressEntry: Identifiable, Equatable {
     var stage: String {
         switch phase {
         case .idle: return mode == .extract ? "等待解压" : "等待压缩"
+        case .cancelled: return "已取消"
+        case .scanning: return "检查文件"
+        case .finishing, .outputs: return "正在保存"
+        case .plan: return "读取信息"
         case .waitingForPassword: return "等待密码"
         case .skipped: return "已跳过"
         case .preparing: return "准备中"
@@ -55,9 +130,14 @@ struct ProgressEntry: Identifiable, Equatable {
 
     var progress: Double? {
         switch phase {
-        case .idle, .waitingForPassword, .skipped: return 0
-        case .compressing(let value, _), .extracting(let value, _), .verifying(let value, _):
-            return value > 0 ? min(value, 1) : nil
+        case .idle, .waitingForPassword, .skipped, .cancelled: return 0
+        case .compressing(let f, _): return f > 0 ? f * (readback ? 0.55 : 0.80) : nil
+        case .extracting(let f, _): return f > 0 ? 0.98 * f : nil
+        case .verifying(let f, _):
+            let base = readback ? 0.55 : 0.80
+            return base + f * (0.98 - base)
+        case .finishing: return 0.98
+        case .trashing: return 0.99
         case .completed, .failed: return 1
         default: return nil
         }

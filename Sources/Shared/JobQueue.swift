@@ -100,7 +100,7 @@ struct JobQueue {
               job.itemPaths.allSatisfy({ path in
                   path.hasPrefix("/") && !path.contains("\0") && path != "/" &&
                   URL(fileURLWithPath: path, isDirectory: false).standardizedFileURL.path == path &&
-                  (job.mode != .extract || (path as NSString).pathExtension.lowercased() == "7z")
+                  (job.mode != .extract || ArchiveName.supports((path as NSString).lastPathComponent))
               }) else { throw Failure.invalid }
         var entry = stat()
         guard fstatat(dir, name, &entry, AT_SYMLINK_NOFOLLOW) == 0,

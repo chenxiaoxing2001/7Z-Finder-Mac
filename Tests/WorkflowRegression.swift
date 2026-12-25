@@ -13,6 +13,7 @@ enum WorkflowRegression {
         if CommandLine.arguments.contains("--with-configured-engine") {
             try realEngine(root)
             try PasswordRegression().run(in: root)
+            try ArchiveRegression.run(in: root)
         }
     }
 

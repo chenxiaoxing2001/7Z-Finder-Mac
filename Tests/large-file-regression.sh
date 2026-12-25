@@ -19,6 +19,7 @@ done
 [[ "$literal" == 1 ]] || exit 7
 shift
 case "$action" in
+  l) echo 'Size = 32' ;;
   a)
     printf 'placeholder-7z' > "$1"
     sleep 1 ;;
@@ -38,6 +39,6 @@ JSON
     flags+=(-vfsoverlay "$scratch/overlay.yaml" -Xcc -ivfsoverlay -Xcc "$scratch/overlay.yaml")
 fi
 xcrun swiftc "${flags[@]}" "$project/Sources/Shared/Models.swift" \
-    "$project/Sources/App/CompressionPolicy.swift" "$project/Sources/App/StagingCloner.swift" \
+    "$project/Sources/App/TaskRuntime.swift" "$project/Sources/App/CompressionPolicy.swift" "$project/Sources/App/StagingCloner.swift" \
     "$project/Sources/App/CompressionEngine.swift" "$project/Tests/LargeFileRegression.swift" -o tests
 ./tests

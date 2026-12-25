@@ -19,11 +19,11 @@
     <key>CFBundlePackageType</key>
     <string>APPL</string>
     <key>CFBundleShortVersionString</key>
-    <string>1.0.7</string>
+    <string>1.1.0</string>
     <key>CFBundleVersion</key>
-    <string>9</string>
+    <string>10</string>
     <key>LSMinimumSystemVersion</key>
-    <string>15.0</string>
+    <string>14.0</string>
     <key>LSUIElement</key>
     <true/>
     <key>NSHighResolutionCapable</key>
@@ -49,6 +49,18 @@
             <array>
                 <string>7z</string>
             </array>
+        </dict>
+        <dict>
+            <key>CFBundleTypeName</key>
+            <string>RAR Archive</string>
+            <key>CFBundleTypeRole</key>
+            <string>Viewer</string>
+            <key>LSHandlerRank</key>
+            <string>Alternate</string>
+            <key>LSItemContentTypes</key>
+            <array><string>com.rarlab.rar-archive</string></array>
+            <key>CFBundleTypeExtensions</key>
+            <array><string>rar</string></array>
         </dict>
     </array>
     <key>UTImportedTypeDeclarations</key>
@@ -76,6 +88,14 @@
                     <string>application/x-7z-compressed</string>
                 </array>
             </dict>
+        </dict>
+        <dict>
+            <key>UTTypeIdentifier</key>
+            <string>com.rarlab.rar-archive</string>
+            <key>UTTypeConformsTo</key>
+            <array><string>public.archive</string><string>public.data</string></array>
+            <key>UTTypeTagSpecification</key>
+            <dict><key>public.filename-extension</key><array><string>rar</string></array></dict>
         </dict>
     </array>
     <key>CFBundleURLTypes</key>

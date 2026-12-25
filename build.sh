@@ -13,7 +13,7 @@ PROJECT_DIR="$(cd "$(dirname "$0")" && pwd)"
 APP_NAME="7Z右键挂载器"
 FINAL_APP="${PROJECT_DIR}/${APP_NAME}.app"
 RESOURCE_SOURCE="${PROJECT_DIR}/Resources"
-TARGET="$(uname -m)-apple-macosx15.0"
+TARGET="$(uname -m)-apple-macosx14.0"
 SDK_PATH="$(xcrun --sdk macosx --show-sdk-path)"
 
 # Stage on the destination volume. Only a complete, verified app can replace the old one.
@@ -66,21 +66,26 @@ for icon in AppIcon 7zDocIcon; do
     fi
 done
 
-echo "==> 2/5 编译主应用 (${TARGET})..."
-swiftc "${SWIFT_FLAGS[@]}" \
-  -module-name SevenZMounter \
-  -framework AppKit -framework SwiftUI -framework ApplicationServices \
-  -framework CoreGraphics -framework ServiceManagement -framework UniformTypeIdentifiers \
-  "${PROJECT_DIR}/Sources/Shared/"*.swift "${PROJECT_DIR}/Sources/App/"*.swift \
-  -o "${CONTENTS_DIR}/MacOS/${APP_NAME}"
+for arch in arm64 x86_64; do
+    SWIFT_FLAGS[4]="$arch-apple-macosx14.0"
+    echo "==> 2/5 编译主应用 ($arch)..."
+    swiftc "${SWIFT_FLAGS[@]}" \
+      -module-name SevenZMounter \
+      -framework AppKit -framework SwiftUI -framework ApplicationServices \
+      -framework CoreGraphics -framework ServiceManagement -framework UniformTypeIdentifiers \
+      "${PROJECT_DIR}/Sources/Shared/"*.swift "${PROJECT_DIR}/Sources/App/"*.swift \
+      -o "$TMP_BUILD/main-$arch"
 
-echo "==> 3/5 编译访达一级右键扩展 (${TARGET})..."
-swiftc "${SWIFT_FLAGS[@]}" \
-  -module-name FinderSyncExt -application-extension \
-  -Xlinker -e -Xlinker _NSExtensionMain \
-  -framework Cocoa -framework FinderSync \
-  "${PROJECT_DIR}/Sources/Shared/"*.swift "${PROJECT_DIR}/Sources/FinderSync/"*.swift \
-  -o "${EXT_CONTENTS}/MacOS/7ZFinderExtension"
+    echo "==> 3/5 编译访达一级右键扩展 ($arch)..."
+    swiftc "${SWIFT_FLAGS[@]}" \
+      -module-name FinderSyncExt -application-extension \
+      -Xlinker -e -Xlinker _NSExtensionMain \
+      -framework Cocoa -framework FinderSync \
+      "${PROJECT_DIR}/Sources/Shared/"*.swift "${PROJECT_DIR}/Sources/FinderSync/"*.swift \
+      -o "$TMP_BUILD/finder-$arch"
+done
+xcrun lipo -create "$TMP_BUILD/main-arm64" "$TMP_BUILD/main-x86_64" -output "$CONTENTS_DIR/MacOS/$APP_NAME"
+xcrun lipo -create "$TMP_BUILD/finder-arm64" "$TMP_BUILD/finder-x86_64" -output "$EXT_CONTENTS/MacOS/7ZFinderExtension"
 
 echo "==> 4/5 进行本地 ad-hoc 签名并校验..."
 codesign --force --sign - --entitlements "${RESOURCE_SOURCE}/ExtensionEntitlements.plist" "${EXT_BUNDLE}"

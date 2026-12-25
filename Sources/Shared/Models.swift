@@ -5,9 +5,9 @@ public enum AppConstants {
     public static let appBundleID = "com.local.sevenzmounter"
     public static let extensionBundleID = "com.local.sevenzmounter.findersync"
     public static let urlScheme = "sevenzmounter"
-    public static let fallbackVersion = "1.0.7"
+    public static let fallbackVersion = "1.1.0"
 
-    public static let menuTitleExtract = "解压.7z"
+    public static let menuTitleExtract = "解压归档"
     public static let menuTitleCompress = "压缩到.7z"
     public static let menuTitleCompressAndTrash = "压缩到.7z并删除"
     public static let archiveFolderName = "归档"
@@ -130,6 +130,11 @@ public enum CompressionHUDPhase: Equatable, Sendable {
     case idle
     case waitingForPassword
     case skipped
+    case scanning
+    case cancelled
+    case finishing
+    case plan(bytes: Int64, readback: Bool)
+    case outputs(paths: [String], bytes: Int64)
     case preparing
     case staging(detail: String)
     case compressing(progress: Double, detail: String)
@@ -138,4 +143,37 @@ public enum CompressionHUDPhase: Equatable, Sendable {
     case trashing(detail: String)
     case completed(archiveName: String, trashedCount: Int, isExtract: Bool = false)
     case failed(message: String)
+}
+
+enum ArchiveName {
+    struct Series {
+        let prefix: String
+        let digits: Int
+        let suffix: String
+        let index: Int
+        func name(_ n: Int) -> String { prefix + String(format: "%0*d", digits, n) + suffix }
+    }
+
+    static func series(_ name: String) -> Series? {
+        let rar = name.lowercased().hasSuffix(".rar")
+        let base = rar ? String(name.dropLast(4)) : name
+        let number = String(base.reversed().prefix(while: { $0.isASCII && $0.isNumber }).reversed())
+        let prefix = String(base.dropLast(number.count))
+        guard (rar ? prefix.lowercased().hasSuffix(".part") :
+               prefix.lowercased().hasSuffix(".7z.") && number.count >= 3),
+              number.count <= 7, let index = Int(number), index > 0 else { return nil }
+        return Series(prefix: prefix, digits: rar ? number.count : 3,
+                      suffix: rar ? String(name.suffix(4)) : "", index: index)
+    }
+
+    static func supports(_ name: String) -> Bool {
+        let ext = (name as NSString).pathExtension.lowercased()
+        return ext == "7z" || ext == "rar" || series(name) != nil
+    }
+
+    static func firstPath(_ path: String) -> String {
+        let file = URL(fileURLWithPath: path, isDirectory: false)
+        guard let part = series(file.lastPathComponent) else { return path }
+        return file.deletingLastPathComponent().appendingPathComponent(part.name(1), isDirectory: false).path
+    }
 }

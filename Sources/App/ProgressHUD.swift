@@ -5,6 +5,7 @@ import SwiftUI
 private final class HUDState: ObservableObject {
     @Published var entries: [ProgressEntry] = []
     @Published var scrolls = false
+    var cancel: (String) -> Void = { _ in }
 }
 
 /// One nonactivating panel for all jobs. The live task count is owned by AppDelegate.
@@ -21,6 +22,14 @@ final class ProgressHUDController {
     private var generation = 0
     var isDisplaying: Bool { !rows.isEmpty || panel != nil }
     var panelFrame: CGRect? { panel?.frame }
+    var cancel: (String) -> Void {
+        get { state.cancel }
+        set { state.cancel = newValue }
+    }
+    func stopping(_ id: String) {
+        rows[id]?.stopping = true
+        renderSoon(resize: false)
+    }
     var onIdle: (() -> Void)?
 
     func enqueue(_ job: CompressionJob) {
@@ -41,12 +50,12 @@ final class ProgressHUDController {
 
     func update(id: String, phase: CompressionHUDPhase) {
         guard var entry = rows[id], !entry.finished else { return }
-        entry.phase = phase
+        entry.receive(phase)
         rows[id] = entry
         renderSoon(resize: entry.finished)
         guard entry.finished else { return }
         let delay: TimeInterval
-        if case .failed = phase { delay = 3.2 } else { delay = 1.15 }
+        if case .failed = phase { delay = 3.2 } else { delay = 2.2 }
         DispatchQueue.main.asyncAfter(deadline: .now() + delay) { [weak self] in
             guard let self, self.rows[id]?.finished == true else { return }
             self.rows[id] = nil
@@ -83,7 +92,12 @@ final class ProgressHUDController {
                                     available: display.visibleFrame, center: center)
         state.scrolls = layout.scrolls
         if let panel {
-            if panel.frame != layout.frame { panel.setFrame(layout.frame, display: true) }
+            if panel.frame != layout.frame {
+                NSAnimationContext.runAnimationGroup { context in
+                    context.duration = NSWorkspace.shared.accessibilityDisplayShouldReduceMotion ? 0 : 0.18
+                    panel.animator().setFrame(layout.frame, display: true)
+                }
+            }
             return
         }
         let window = NSPanel(contentRect: layout.frame, styleMask: [.borderless, .nonactivatingPanel, .fullSizeContentView],
@@ -186,7 +200,7 @@ private struct CapsuleHUD: View {
     private var taskRows: some View {
         LazyVStack(spacing: 0) {
             ForEach(state.entries) { entry in
-                TaskRow(entry: entry)
+                TaskRow(entry: entry, cancel: state.cancel)
                     .frame(height: ProgressLayout.rowHeight)
             }
         }
@@ -195,12 +209,13 @@ private struct CapsuleHUD: View {
 
 private struct TaskRow: View {
     let entry: ProgressEntry
+    let cancel: (String) -> Void
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
 
     private var appearance: (String, Color) {
         switch entry.phase {
         case .waitingForPassword: return ("lock.fill", .orange)
-        case .skipped: return ("forward.end.fill", .gray)
+        case .skipped, .cancelled: return ("forward.end.fill", .gray)
         case .idle: return ("clock", .gray)
         case .completed: return ("checkmark", .green)
         case .failed: return ("exclamationmark", .red)
@@ -219,7 +234,7 @@ private struct TaskRow: View {
                 .foregroundStyle(.white)
                 .frame(width: 33, height: 33)
                 .background(tint.gradient, in: Circle())
-            VStack(spacing: 7) {
+            VStack(spacing: 4) {
                 HStack(spacing: 10) {
                     Text(verbatim: entry.label)
                         .lineLimit(1)
@@ -250,10 +265,35 @@ private struct TaskRow: View {
                         }
                     }.clipShape(Capsule())
                 }.frame(height: 5)
+                if !entry.finished && !entry.waiting {
+                    TimelineView(.periodic(from: entry.lastUpdate, by: 2)) { tick in
+                        if let status = entry.status(at: tick.date) {
+                            Text(status).font(.system(size: 10).monospacedDigit())
+                                .foregroundStyle(.secondary).lineLimit(1).minimumScaleFactor(0.78)
+                                .frame(maxWidth: .infinity, alignment: .leading)
+                        }
+                    }
+                }
+            }
+            if entry.cancellable {
+                Button { cancel(entry.id) } label: {
+                    Image(systemName: "xmark.circle.fill").font(.system(size: 16)).foregroundStyle(.secondary)
+                }.buttonStyle(.plain).help("取消此任务").accessibilityLabel("取消此任务")
+            } else if entry.finished && !entry.outputs.isEmpty {
+                Button { reveal() } label: {
+                    Image(systemName: "folder").foregroundStyle(.secondary)
+                }.buttonStyle(.plain).help("在访达中显示").accessibilityLabel("定位结果")
             }
         }
         .padding(.horizontal, 20)
-        .accessibilityElement(children: .combine)
+        .contentShape(Rectangle())
+        .onTapGesture { if entry.finished { reveal() } }
+        .accessibilityElement(children: .contain)
+    }
+
+    private func reveal() {
+        guard !entry.outputs.isEmpty else { return }
+        NSWorkspace.shared.activateFileViewerSelecting(entry.outputs.map { URL(fileURLWithPath: $0) })
     }
 }
 

@@ -26,6 +26,8 @@ final class AppLog: @unchecked Sendable {
     let maxReadBytes: Int
     private let queue = DispatchQueue(label: "com.local.sevenzmounter.log")
     private let fileManager = FileManager.default
+    private var cached: (entries: Int, bytes: Int)?
+    private var changePending = false
 
     init(directory: URL, maxBytes: Int = 1_048_576, maxReadBytes: Int = 256 * 1024) {
         self.directoryURL = directory
@@ -79,14 +81,14 @@ final class AppLog: @unchecked Sendable {
     func recentText(maxBytes: Int? = nil) -> String {
         let limit = max(1024, maxBytes ?? maxReadBytes)
         return queue.sync {
-            guard let data = fileManager.contents(atPath: fileURL.path) else { return "" }
-            var slice = data
-            var truncated = false
-            if data.count > limit {
-                slice = data.suffix(limit)
-                truncated = true
-            }
-            var text = String(decoding: slice, as: UTF8.self)
+            guard let file = try? FileHandle(forReadingFrom: fileURL) else { return "" }
+            defer { try? file.close() }
+            guard let length = try? file.seekToEnd() else { return "" }
+            let truncated = length > UInt64(limit)
+            do { try file.seek(toOffset: truncated ? length - UInt64(limit) : 0) }
+            catch { return "" }
+            guard let data = try? file.read(upToCount: limit) else { return "" }
+            var text = String(decoding: data, as: UTF8.self)
             if truncated, let newline = text.firstIndex(of: "\n") {
                 text = String(text[text.index(after: newline)...])
                 return "……仅显示最近的 \(limit / 1024) KB，完整内容请查看日志文件……\n" + text
@@ -98,17 +100,22 @@ final class AppLog: @unchecked Sendable {
     /// Number of log entries and byte size of the current log file.
     func summary() -> (entries: Int, bytes: Int) {
         queue.sync {
+            if let cached { return cached }
             guard let data = fileManager.contents(atPath: fileURL.path) else { return (0, 0) }
             let entries = String(decoding: data, as: UTF8.self)
                 .split(separator: "\n", omittingEmptySubsequences: true)
                 .filter { $0.hasPrefix("[") }
                 .count
+            cached = (entries, data.count)
             return (entries, data.count)
         }
     }
 
     func summaryText() -> String {
-        let value = summary()
+        Self.describe(summary())
+    }
+
+    static func describe(_ value: (entries: Int, bytes: Int)) -> String {
         guard value.bytes > 0 else { return "暂无记录" }
         let size = ByteCountFormatter.string(fromByteCount: Int64(value.bytes), countStyle: .file)
         return "\(value.entries) 条记录 · \(size)"
@@ -116,10 +123,11 @@ final class AppLog: @unchecked Sendable {
 
     func clear() {
         queue.sync {
+            cached = nil
             try? fileManager.removeItem(at: fileURL)
             try? fileManager.removeItem(at: rotatedFileURL)
+            notifyChange()
         }
-        notifyChange()
     }
 
     // MARK: - Private
@@ -147,8 +155,12 @@ final class AppLog: @unchecked Sendable {
             }
             let handle = try FileHandle(forWritingTo: fileURL)
             defer { try? handle.close() }
-            try handle.seekToEnd()
+            let offset = try handle.seekToEnd()
             try handle.write(contentsOf: data)
+            if offset == 0 { cached = (1, data.count) }
+            else if let previous = cached, previous.bytes == Int(offset) {
+                cached = (previous.entries + 1, previous.bytes + data.count)
+            } else { cached = nil }
             try? fileManager.setAttributes([.posixPermissions: 0o600], ofItemAtPath: fileURL.path)
             notifyChange()
         } catch {
@@ -157,8 +169,13 @@ final class AppLog: @unchecked Sendable {
     }
 
     private func notifyChange() {
-        DispatchQueue.main.async {
-            NotificationCenter.default.post(name: Self.didChangeNotification, object: nil)
+        guard !changePending else { return }
+        changePending = true
+        queue.asyncAfter(deadline: .now() + 0.25) {
+            self.changePending = false
+            DispatchQueue.main.async {
+                NotificationCenter.default.post(name: Self.didChangeNotification, object: nil)
+            }
         }
     }
 

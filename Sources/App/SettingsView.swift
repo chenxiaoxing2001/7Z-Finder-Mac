@@ -109,10 +109,16 @@ final class SettingsViewModel: ObservableObject {
         }
     }
 
+    private var logGeneration = 0
     private func refreshLogSummary() {
-        let summary = AppLog.shared.summary()
-        logSummaryText = AppLog.shared.summaryText()
-        hasLogFile = summary.bytes > 0
+        logGeneration += 1
+        let token = logGeneration
+        Task { [weak self] in
+            let summary = await Task.detached { AppLog.shared.summary() }.value
+            guard let self, token == self.logGeneration else { return }
+            self.logSummaryText = AppLog.describe(summary)
+            self.hasLogFile = summary.bytes > 0
+        }
     }
 
     private func logError(_ category: String, _ message: String, detail: String? = nil) {
@@ -464,6 +470,10 @@ private struct WindowGlassBackdrop: NSViewRepresentable {
 }
 
 struct SettingsView: View {
+    @AppStorage("packing") private var packing = Packing.smart.rawValue
+    @AppStorage("splitMiB") private var splitMiB = 0
+    @AppStorage("conserveEnergy") private var conserveEnergy = false
+    @AppStorage("logMetrics") private var logMetrics = false
     @ObservedObject var viewModel: SettingsViewModel
     @Environment(\.colorScheme) private var colorScheme
 
@@ -486,6 +496,8 @@ struct SettingsView: View {
                     headerSection
 
                     sevenZipCard
+
+                    packingCard
 
                     defaultOpenCard
 
@@ -689,7 +701,7 @@ struct SettingsView: View {
                     VStack(alignment: .leading, spacing: 2) {
                         Label("添加到访达右键菜单", systemImage: "cursorarrow.click.2")
                             .font(.system(size: 13.5, weight: .semibold))
-                        Text("在一级菜单显示「压缩到.7z」与「压缩到.7z并删除」（均含完整性校验）")
+                        Text("支持 7z 压缩、分卷及 RAR 解压，ZIP 保持系统设置")
                             .font(.system(size: 11.2))
                             .foregroundStyle(.secondary)
                     }
@@ -742,6 +754,36 @@ struct SettingsView: View {
         }
     }
 
+    private var packingCard: some View {
+        glassCard {
+            VStack(alignment: .leading, spacing: 10) {
+                Label("7z 压缩偏好", systemImage: "slider.horizontal.3")
+                    .font(.system(size: 13.5, weight: .semibold))
+                HStack(spacing: 18) {
+                    Picker("模式", selection: $packing) {
+                        ForEach(Packing.allCases, id: \.rawValue) { mode in
+                            Text(mode.rawValue).tag(mode.rawValue)
+                        }
+                    }
+                    Picker("分卷", selection: $splitMiB) {
+                        Text("关闭").tag(0)
+                        ForEach([100, 500, 1024, 2048, 4000], id: \.self) { size in
+                            Text("\(size) MiB").tag(size)
+                        }
+                    }
+                }
+                .controlSize(.small)
+                Text(splitMiB == 0
+                     ? "智能模式会抽样判断是否值得压缩。极速打包只归档，所有模式都保留校验。"
+                     : "新任务会生成 .7z.001 等分卷，整组校验后保存在同一文件夹。")
+                    .font(.callout).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
+                Divider()
+                Toggle("节能运行，限制并发和压缩线程", isOn: $conserveEnergy)
+                Toggle("在日志中记录耗时、平均速度和压缩率", isOn: $logMetrics)
+            }
+        }
+    }
+
     private var defaultOpenCard: some View {
         glassCard {
             HStack(alignment: .center, spacing: 10) {
@@ -785,7 +827,7 @@ struct SettingsView: View {
                     .buttonStyle(.borderedProminent)
                     .controlSize(.small)
                     .disabled(DefaultOpenManager.archiveType == nil)
-                    .help("把本应用设为 .7z 的默认打开程序，与右键「解压.7z」效果一致")
+                    .help("把本应用设为 .7z 的默认打开程序，与右键「解压归档」效果一致")
                 }
             }
         }

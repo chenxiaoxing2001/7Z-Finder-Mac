@@ -38,7 +38,7 @@ final class FinderSync: FIFinderSync {
     }
 
     private func isArchive(_ url: URL) -> Bool {
-        url.isFileURL && !url.hasDirectoryPath && url.pathExtension.lowercased() == "7z"
+        url.isFileURL && !url.hasDirectoryPath && ArchiveName.supports(url.lastPathComponent)
     }
 
     override func menu(for menuKind: FIMenuKind) -> NSMenu? {
@@ -53,8 +53,8 @@ final class FinderSync: FIFinderSync {
 
         let menu = NSMenu(title: "")
 
-        let hasSevenZip = items.contains(where: isArchive)
-        if hasSevenZip {
+        let hasArchive = items.contains(where: isArchive)
+        if hasArchive {
             let extractItem = NSMenuItem(
                 title: AppConstants.menuTitleExtract,
                 action: #selector(extractSevenZip(_:)),

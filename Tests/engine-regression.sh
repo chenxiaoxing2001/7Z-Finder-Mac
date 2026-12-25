@@ -19,7 +19,9 @@ done
 [[ "$literal" == 1 ]] || exit 7
 shift
 case "$action" in
+  l) echo 'Size = 32' ;;
   a)
+    if [[ "$1" == */stall/* ]]; then exec /bin/sleep 20; fi
     if [[ "$1" == */incomplete/* ]]; then
       /usr/bin/tar -cf "$1" --format 7zip -- "$2/first.txt"
     else
@@ -49,5 +51,5 @@ EOF
     set -- "$@" -vfsoverlay "$scratch/overlay.yaml" -Xcc -ivfsoverlay -Xcc "$scratch/overlay.yaml"
 fi
 xcrun swiftc "$@" "$project/Sources/Shared/Models.swift" \
-  "$project/Sources/App/CompressionPolicy.swift" "$project/Sources/App/StagingCloner.swift" "$project/Sources/App/CompressionEngine.swift" "$project/Tests/EngineRegression.swift" -o tests
+  "$project/Sources/App/TaskRuntime.swift" "$project/Sources/App/CompressionPolicy.swift" "$project/Sources/App/StagingCloner.swift" "$project/Sources/App/CompressionEngine.swift" "$project/Tests/EngineRegression.swift" -o tests
 ./tests

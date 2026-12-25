@@ -8,7 +8,7 @@ struct JobTracker {
     mutating func begin(_ id: String) -> Bool { active.insert(id).inserted }
     mutating func accept(_ phase: CompressionHUDPhase, for id: String) -> Bool {
         switch phase {
-        case .completed, .failed, .skipped: return active.remove(id) != nil
+        case .completed, .failed, .cancelled, .skipped: return active.remove(id) != nil
         default: return active.contains(id)
         }
     }

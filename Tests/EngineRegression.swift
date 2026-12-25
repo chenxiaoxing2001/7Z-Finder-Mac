@@ -68,6 +68,23 @@ enum EngineRegression {
             return value
         }
 
+        try write("stall/item", "keep")
+        let control = JobControl()
+        let stopped = Events()
+        let stalled = CompressionJob(mode: .keepSource, itemPaths: [path("stall/item").path])
+        CompressionEngine().run(job: stalled, control: control) { phase in
+            switch phase {
+            case .compressing: DispatchQueue.global().asyncAfter(deadline: .now() + 0.35) { control.cancel() }
+            case .cancelled: stopped.done.signal()
+            default: break
+            }
+        }
+        precondition(stopped.done.wait(timeout: .now() + 5) == .success)
+        try assertContent("stall/item", "keep")
+        let contents = try fm.contentsOfDirectory(atPath: path("stall").path)
+        precondition(contents == ["item"])
+        print("PASS cancellation interrupts a silent engine and cleans staging")
+
         try write("same/A/报告.txt", "one")
         try write("same/B/报告.txt", "two")
         let pair = ["same/A/报告.txt", "same/B/报告.txt"]
@@ -113,8 +130,8 @@ enum EngineRegression {
         let finderFolder = path("finder")
         run("finder metadata changes tolerated", ["finder"], moved: 1) { phase in
             guard case .compressing = phase else { return false }
-            try! Data("view-metadata".utf8).write(to: finderFolder.appendingPathComponent(".DS_Store"))
-            try! Data("view-metadata".utf8).write(to: finderFolder.appendingPathComponent("sub/.DS_Store"))
+            try! Data([0,0,0,1,66,117,100,49] + Array("view-metadata".utf8)).write(to: finderFolder.appendingPathComponent(".DS_Store"))
+            try! Data([0,0,0,1,66,117,100,49] + Array("view-metadata".utf8)).write(to: finderFolder.appendingPathComponent("sub/.DS_Store"))
             setxattr(finderFolder.appendingPathComponent("a.jpg").path, "user.finder-touch", "1", 1, 0, 0)
             return true
         }
