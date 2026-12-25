@@ -40,5 +40,5 @@ JSON
 fi
 xcrun swiftc "${flags[@]}" "$project/Sources/Shared/Models.swift" \
     "$project/Sources/App/TaskRuntime.swift" "$project/Sources/App/CompressionPolicy.swift" "$project/Sources/App/StagingCloner.swift" \
-    "$project/Sources/App/CompressionEngine.swift" "$project/Tests/LargeFileRegression.swift" -o tests
+    "$project/Sources/App/MemoryWorkspace.swift" "$project/Sources/App/MemoryReadback.swift" "$project/Sources/App/CompressionEngine.swift" "$project/Tests/LargeFileRegression.swift" -o tests
 ./tests

@@ -19,7 +19,15 @@ done
 [[ "$literal" == 1 ]] || exit 7
 shift
 case "$action" in
-  l) echo 'Size = 32' ;;
+  l)
+    if [[ "$1" == */stream-*/* ]]; then
+      printf 'Path = item\nSize = 4\nAttributes = A -rw-r--r--\n\n'
+      if [[ "$1" == */stream-duplicate/* ]]; then
+        printf 'Path = item\nSize = 4\nAttributes = A -rw-r--r--\n\n'
+      fi
+    else
+      echo 'Size = 32'
+    fi ;;
   a)
     if [[ "$1" == */stall/* ]]; then exec /bin/sleep 20; fi
     if [[ "$1" == */incomplete/* ]]; then
@@ -34,6 +42,13 @@ case "$action" in
     fi
     /usr/bin/tar -xOf "$1" >/dev/null ;;
   x)
+    case "$1" in
+        */stream-short/*) printf 'abc'; exit 0 ;;
+        */stream-extra/*) printf 'abcd!'; exit 0 ;;
+        */stream-wrong/*) printf 'abce'; exit 0 ;;
+        */stream-exit/*) printf 'abcd'; exit 2 ;;
+        */stream-ok/*) printf 'diagnostic' >&2; printf 'abcd'; exit 0 ;;
+    esac
     if [[ "$1" == */restricted/* ]]; then echo 'Dangerous link' >&2; exit 2; fi
     /usr/bin/tar -xf "$1" ;;
   *) exit 2 ;;
@@ -51,5 +66,5 @@ EOF
     set -- "$@" -vfsoverlay "$scratch/overlay.yaml" -Xcc -ivfsoverlay -Xcc "$scratch/overlay.yaml"
 fi
 xcrun swiftc "$@" "$project/Sources/Shared/Models.swift" \
-  "$project/Sources/App/TaskRuntime.swift" "$project/Sources/App/CompressionPolicy.swift" "$project/Sources/App/StagingCloner.swift" "$project/Sources/App/CompressionEngine.swift" "$project/Tests/EngineRegression.swift" -o tests
+  "$project/Sources/App/TaskRuntime.swift" "$project/Sources/App/CompressionPolicy.swift" "$project/Sources/App/StagingCloner.swift" "$project/Sources/App/MemoryWorkspace.swift" "$project/Sources/App/MemoryReadback.swift" "$project/Sources/App/CompressionEngine.swift" "$project/Tests/EngineRegression.swift" -o tests
 ./tests

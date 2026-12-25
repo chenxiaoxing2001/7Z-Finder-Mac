@@ -5,7 +5,7 @@ public enum AppConstants {
     public static let appBundleID = "com.local.sevenzmounter"
     public static let extensionBundleID = "com.local.sevenzmounter.findersync"
     public static let urlScheme = "sevenzmounter"
-    public static let fallbackVersion = "1.1.0"
+    public static let fallbackVersion = "1.1.1"
 
     public static let menuTitleExtract = "解压归档"
     public static let menuTitleCompress = "压缩到.7z"

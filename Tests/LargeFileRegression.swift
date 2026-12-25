@@ -55,6 +55,48 @@ enum LargeFileRegression {
 
         // MARK: Scheduling and memory policy
 
+        let mb = WorkspaceBudget.mib
+        func capacity(_ limit: Int, _ free: Int64, _ reserved: Int64 = 0, _ pressure: Bool = false) -> Int64 {
+            WorkspaceBudget.capacity(limitMiB: limit, free: free * mb, reserved: reserved * mb,
+                                     physical: 48 << 30, pressure: pressure) / mb
+        }
+        check(capacity(0, 8192) == 0 && capacity(-1, 29491) == 8192, "48 GiB with 60 percent available allows 8 GiB")
+        check(capacity(-1, 20480) == 8192 && capacity(-1, 20480, 1024) == 7168, "shared automatic allowance")
+        check(WorkspaceBudget.automaticLimit(physical: 96 << 30) == 16384 * mb &&
+              WorkspaceBudget.automaticLimit(physical: 192 << 30) == 32768 * mb, "automatic follows hardware above the 16 GiB preset")
+        check(WorkspaceBudget.automaticLimit(physical: 24 << 30) == 4096 * mb, "24 GiB scales to 4 GiB")
+        check(WorkspaceBudget.choices.contains(16384) && capacity(16384, 40960) == 16384,
+              "16 GiB manual preset")
+        check(WorkspaceBudget.parseGiB(" 12.5 ", physical: 48 << 30) == 12800 &&
+              WorkspaceBudget.parseGiB("24", physical: 96 << 30) == 24576 &&
+              WorkspaceBudget.parseGiB("0.125", physical: 48 << 30) == 128, "fractional and large custom GiB values")
+        for bad in ["", "0", "-1", "0.124", "48.1", "Inf", "NaN", "abc", "1.2.3", "1e8"] {
+            check(WorkspaceBudget.parseGiB(bad, physical: 48 << 30) == nil, "reject invalid custom input [\(bad)]")
+        }
+        check(WorkspaceBudget.resolvedLimit(-1, customMiB: 24576) == -1 &&
+              WorkspaceBudget.resolvedLimit(WorkspaceBudget.custom, customMiB: 24576, physical: 96 << 30) == 24576 &&
+              WorkspaceBudget.resolvedLimit(WorkspaceBudget.custom, customMiB: 24576, physical: 16 << 30) == -1,
+              "custom and automatic selection stay independent across machines")
+        check(WorkspaceBudget.capacity(limitMiB: 24576, free: 70 << 30, reserved: 0,
+                                       physical: 128 << 30, pressure: false) == 24 << 30,
+              "custom budget above presets")
+        check(WorkspaceBudget.capacity(limitMiB: Int.max, free: 40 << 30, reserved: 0,
+                                       physical: 48 << 30, pressure: false) == 0, "out-of-range stored number cannot overflow")
+        check(WorkspaceBudget.estimatedPages(free: 100, inactive: 40, fileBacked: 30, speculative: 20) == 110 &&
+              WorkspaceBudget.estimatedPages(free: 100, inactive: 40, fileBacked: 200, speculative: 20) == 140 &&
+              WorkspaceBudget.estimatedPages(free: 100, inactive: 40, fileBacked: 0, speculative: 20) == 100,
+              "cache estimate excludes speculative pages and bounds cache allowance")
+        check(WorkspaceBudget.required(bytes: 5 << 30, entries: 1, readback: false)! < 16 << 30,
+              "5 GiB file fits the new 16 GiB workspace")
+        let available = WorkspaceBudget.estimatedAvailableBytes()
+        let room = MemoryWorkspace.available(limit: -1, free: available)
+        print("Local memory in MiB: physical \(ProcessInfo.processInfo.physicalMemory >> 20), estimated available \((available ?? 0) >> 20), automatic limit \(WorkspaceBudget.automaticLimit() >> 20), remaining \(room >> 20)")
+        check(capacity(512, 8192, 128) == 384 && capacity(128, 8192, 128) == 0, "concurrent tasks share cap")
+        check(capacity(8192, 10240) == 4096 && capacity(512, 4196) == 100, "free memory and headroom both limit workspace")
+        check(capacity(512, 8192, 0, true) == 0 && capacity(8192, 900) == 0, "pressure and low RAM bypass memory workspace")
+        check(WorkspaceBudget.required(bytes: 100 * mb, entries: 1, readback: true)! > 300 * mb,
+              "reserve archive, source, readback and overhead")
+        check(WorkspaceBudget.required(bytes: .max, entries: 1, readback: false) == nil, "huge jobs cannot overflow budget")
         let gib: Int64 = 1024 * 1024 * 1024
         let gibU: UInt64 = 1024 * 1024 * 1024
         check(CompressionPolicy.exclusiveJobBytes == 4 * gib, "large job threshold is 4 GiB")
@@ -68,6 +110,13 @@ enum LargeFileRegression {
         check(CompressionPolicy.threadCount(totalBytes: 0, cores: 16, memory: 4 * gibU) == 2, "4 GiB scales down to 2 threads")
         check(CompressionPolicy.threadCount(totalBytes: 0, cores: 1, memory: 64 * gibU) == 1, "single core stays at one thread")
         check(CompressionPolicy.threadCount(totalBytes: 0, cores: 16, memory: 1 * gibU) == 1, "very low RAM stays at one thread")
+        for (ram, mib) in [(4, 1), (8, 1), (16, 2), (32, 4), (48, 4), (64, 8), (192, 8)] {
+            check(CompressionPolicy.readbackBufferBytes(memory: UInt64(ram) * gibU) == mib << 20,
+                  "\(ram) GiB sets comparison buffer ceiling to \(mib) MiB")
+        }
+        check(CompressionPolicy.readbackBufferBytes(memory: 64 * gibU, constrained: true) == 256 << 10,
+              "memory pressure reduces the comparison buffer to 256 KiB")
+        print("Detected \(ProcessInfo.processInfo.physicalMemory >> 30) GiB, readback cap \(CompressionPolicy.readbackBufferBytes() >> 20) MiB")
         check(CompressionPolicy.readbackRequiredBytes(for: 100 * gib) == 101 * gib + 64 * 1024 * 1024, "readback keeps margin")
         check(CompressionPolicy.readbackRequiredBytes(for: Int64.max) == Int64.max, "readback estimate saturates")
         check(CompressionPolicy.saturatedSum([Int64.max, 1]) == Int64.max, "byte sum saturates")
@@ -185,7 +234,7 @@ enum LargeFileRegression {
 
         // MARK: Readback space preflight
 
-        // Deleting mode extracts a full readback copy before touching the source. When the
+        // An unsupported listing needs disk verification before touching the source. When the
         // volume cannot hold that copy, fail before extraction/trashing and keep the source.
         let preflight = ResultBox()
         let lowSpaceEngine = CompressionEngine(

@@ -119,9 +119,11 @@ struct ProgressEntry: Identifiable, Equatable {
         case .skipped: return "已跳过"
         case .preparing: return "准备中"
         case .staging: return "整理中"
-        case .compressing: return "压缩中"
+        case .compressing(_, let detail): return detail.hasPrefix("内存压缩：") ? "内存压缩" : "压缩中"
         case .extracting: return "解压中"
-        case .verifying(_, let detail): return detail.contains("回读") ? "回读中" : "校验中"
+        case .verifying(_, let detail):
+            if detail.contains("内存") { return "内存回读" }
+            return detail.contains("回读") ? "回读中" : "校验中"
         case .trashing: return "移至废纸篓"
         case .completed(_, let count, let extract): return count > 0 ? "已清理 \(count) 项" : (extract ? "解压完成" : "压缩完成")
         case .failed: return "处理失败"

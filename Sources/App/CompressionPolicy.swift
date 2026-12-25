@@ -35,6 +35,16 @@ enum CompressionPolicy {
         return max(1, min(hardwareLimit, memoryLimit))
     }
 
+    /// Per-job ceiling for the staged-file comparison buffer. The archive byte
+    /// stream is consumed directly from the process pipe and never accumulated.
+    static func readbackBufferBytes(memory: UInt64 = ProcessInfo.processInfo.physicalMemory,
+                                    constrained: Bool = false) -> Int {
+        if constrained { return 256 * 1024 }
+        let gib = memory >> 30
+        let mib = gib >= 64 ? 8 : gib >= 32 ? 4 : gib >= 16 ? 2 : 1
+        return mib * 1024 * 1024
+    }
+
     /// Worst-case temporary space needed to extract a readback copy for verification.
     /// The archive itself may be incompressible, so the full logical input size plus a
     /// small safety margin is reserved instead of assuming a compression ratio.

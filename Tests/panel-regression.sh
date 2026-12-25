@@ -14,6 +14,6 @@ EOF
     flags+=(-vfsoverlay "$scratch/overlay.yaml" -Xcc -ivfsoverlay -Xcc "$scratch/overlay.yaml")
 fi
 xcrun swiftc "${flags[@]}" "$project"/Sources/Shared/*.swift \
-    "$project"/Sources/App/{ProgressHUD,ProgressDisplay,ScreenLocator,CompressionPolicy,StagingCloner,TaskRuntime,CompressionEngine,SevenZipManager,PasswordPanel,PasswordQueue}.swift \
+    "$project"/Sources/App/{ProgressHUD,ProgressDisplay,ScreenLocator,CompressionPolicy,StagingCloner,TaskRuntime,MemoryWorkspace,MemoryReadback,CompressionEngine,SevenZipManager,PasswordPanel,PasswordQueue}.swift \
     "$project/Tests/PasswordPanelRegression.swift" -o tests
 ./tests "$@"

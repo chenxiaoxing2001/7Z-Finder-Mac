@@ -223,6 +223,8 @@ final class CompressionEngine: Sendable {
         /// Total logical bytes of the file, or of all regular files below a folder.
         let bytes: Int64
         var parts: [URL: Stamp] = [:]
+        var entryCount = 1
+        var links = false
     }
 
     private func requireLocal(_ url: URL, _ stamp: Stamp) throws {
@@ -305,7 +307,8 @@ final class CompressionEngine: Sendable {
             let tree = stamp.isFile ? ["": stamp] : try manifest(at: url)
             guard tree[""] == stamp else { throw changed(url) }
             let bytes = logicalBytes(of: tree)
-            sources.append(Source(url: url, stamp: stamp, original: job.mode == .trashSource ? tree : nil, bytes: bytes))
+            sources.append(Source(url: url, stamp: stamp, original: job.mode == .trashSource ? tree : nil, bytes: bytes,
+                                  entryCount: tree.count, links: tree.values.contains(where: { $0.isLink })))
         }
         if sources.isEmpty && !skipped.isEmpty {
             throw CompressionEngineError.extractionFailed(skipped.joined(separator: "\n"))
@@ -421,7 +424,7 @@ final class CompressionEngine: Sendable {
         let id = try Stamp(root).id
         let receipt = options.journal.flatMap { WorkspaceLease(root)?.record(in: $0) }
         defer {
-            if (try? Stamp(root).id) == id {
+            if (try? Stamp(root).id) == id, MemoryWorkspace.safeToRemove(root) {
                 do {
                     try FileManager.default.removeItem(at: root)
                     if let receipt { try? FileManager.default.removeItem(at: receipt) }
@@ -489,10 +492,13 @@ final class CompressionEngine: Sendable {
         throw CompressionEngineError.invalidSelection("同名项目过多：\(desired.path)")
     }
 
-    private func stage(_ sources: [Source], in input: URL) throws -> (copies: [URL], hasLinks: Bool, level: Int) {
+    private func stage(_ sources: [Source], in input: URL, readback: inout MemoryReadback?) throws -> (copies: [URL], hasLinks: Bool, level: Int) {
         let folder = sources.count == 1 ? input : try makeDirectory(AppConstants.archiveFolderName, in: input)
         var names = Set<String>()
         var hasLinks = false
+        if sources.count > 1 {
+            _ = readback?.include(AppConstants.archiveFolderName, folder: true, size: 0)
+        }
         var candidates = [URL]()
         let copies = try sources.map { source in
             guard try Stamp(source.url) == source.stamp else { throw changed(source.url) }
@@ -520,6 +526,18 @@ final class CompressionEngine: Sendable {
             }
             let staged = try manifest(at: target, cleanStaged: true)
             if staged.values.contains(where: { $0.isLink }) { hasLinks = true }
+            if hasLinks { readback = nil }
+            if let plan = readback {
+                let prefix = sources.count == 1 ? "" : AppConstants.archiveFolderName + "/"
+                let top = prefix + target.lastPathComponent
+                for (relative, stamp) in staged {
+                    let key = relative.isEmpty ? top : top + "/" + relative
+                    if !plan.include(key, folder: stamp.isFolder, size: stamp.size) {
+                        readback = nil
+                        break
+                    }
+                }
+            }
             if options.packing == .smart && !hasLinks && candidates.count <= 512 {
                 for (relative, stamp) in staged where stamp.isFile {
                     candidates.append(relative.isEmpty ? target : target.appendingPathComponent(relative, isDirectory: false))
@@ -545,16 +563,31 @@ final class CompressionEngine: Sendable {
         let base = split ? String(archiveName.dropLast(4)) : archiveName
         progress(.plan(bytes: totalBytes, readback: deleting))
 
-        let publishedName = try inWorkspace(in: directory) { root in
+        let publishedName = try inWorkspace(in: directory) { diskRoot in
+            var memory: MemoryWorkspace?
+            if options.workspaceLimitMiB != 0,
+               let bytes = WorkspaceBudget.required(bytes: totalBytes, entries: sources.reduce(0) { $0 + $1.entryCount },
+                                                    readback: deleting || sources.contains(where: { $0.links })) {
+                memory = MemoryWorkspace.create(in: diskRoot, bytes: bytes, limit: options.workspaceLimitMiB)
+            }
+            if MemoryPressure.shared.constrained {
+                memory?.closeVolume()
+                memory = nil
+            }
+            defer { memory?.closeVolume() }
+            try control.check()
+            let root = memory?.url ?? diskRoot
             progress(.staging(detail: "正在整理 \(sources.count) 个项目…"))
             let input = try makeDirectory("input", in: root)
-            let (staged, hasLinks, level) = try stage(sources, in: input)
+            var readback = deleting && options.memoryReadback ? MemoryReadback(input: input) : nil
+            let (staged, hasLinks, level) = try stage(sources, in: input, readback: &readback)
             let checkReadback = deleting || hasLinks
             let destination = split ? try makeDirectory("parts", in: root) : root
             let temporary = destination.appendingPathComponent(split ? archiveName : "pending.7z", isDirectory: false)
             let out = split ? destination.appendingPathComponent(base, isDirectory: false) : temporary
             progress(.plan(bytes: totalBytes, readback: checkReadback))
-            progress(.compressing(progress: 0, detail: archiveName))
+            let compressionDetail = memory == nil ? archiveName : "内存压缩：" + archiveName
+            progress(.compressing(progress: 0, detail: compressionDetail))
             let limit = CompressionPolicy.threadCount(totalBytes: totalBytes)
             let threadCap = MemoryPressure.shared.constrained ? 1 : (options.conserveEnergy || level == 7 ? 2 : limit)
             let threads = min(limit, threadCap)
@@ -562,7 +595,7 @@ final class CompressionEngine: Sendable {
             if split { compressOptions.append("-v\(options.splitMiB)m") }
             try runTool(tool, compressOptions, [out.path, targetName],
                         in: input, failure: CompressionEngineError.compressionFailed) {
-                progress(.compressing(progress: $0, detail: archiveName))
+                progress(.compressing(progress: $0, detail: compressionDetail))
             }
             let components = split ? try volumes(temporary) : [:]
             let compressed = try Stamp(temporary)
@@ -575,10 +608,28 @@ final class CompressionEngine: Sendable {
             try runTool(tool, ["t"], [temporary.path], in: root, failure: CompressionEngineError.verificationFailed) {
                 progress(.verifying(progress: checkReadback ? $0 * 0.45 : $0, detail: detail))
             }
-            if checkReadback {
-                // Readback extracts a complete second copy beside the pending archive.
-                // Fail clearly before doing that work if the volume cannot hold it. The
-                // source is still untouched, so no cleanup or rollback is needed.
+            var verifiedInMemory = false
+            if let plan = readback {
+                do {
+                    progress(.verifying(progress: 0.45, detail: "正在核对回读清单…"))
+                    try runTool(tool, ["l", "-slt", "-ba", "-sccUTF-8"], [temporary.path], in: root,
+                                readback: plan, failure: CompressionEngineError.verificationFailed) { _ in }
+                    try plan.finishListing()
+                    progress(.verifying(progress: 0.45, detail: "正在内存中回读…"))
+                    try runTool(tool, ["x", "-so"], [temporary.path], in: root, readback: plan,
+                                failure: CompressionEngineError.verificationFailed) {
+                        progress(.verifying(progress: 0.45 + 0.45 * $0, detail: "正在内存中回读…"))
+                    }
+                    try plan.finish()
+                    verifiedInMemory = true
+                } catch is MemoryReadback.Unsupported {
+                    // Unrecognized technical listing. Retain the complete disk check.
+                }
+                readback = nil
+            }
+            if checkReadback && !verifiedInMemory {
+                try control.check()
+                // Only a disk readback requires space for an entire restored copy.
                 let required = CompressionPolicy.readbackRequiredBytes(for: totalBytes)
                 if let available = availableSpace(root), available < required {
                     throw CompressionEngineError.insufficientSpace("""
@@ -611,20 +662,42 @@ final class CompressionEngine: Sendable {
             guard try Stamp(temporary) == compressed, try (!split || volumes(temporary) == components) else {
                 throw changed(temporary)
             }
+            var publishItem = split ? destination : temporary
+            var finalStamp = compressed
+            var finalParts = components
+            if memory != nil {
+                // Only the checked archive crosses onto the destination filesystem.
+                // Recheck the copy before publishing and bind trash guards to its new identity.
+                try control.check()
+                let copy = diskRoot.appendingPathComponent(split ? "parts" : "pending.7z", isDirectory: split)
+                do {
+                    try FileManager.default.copyItem(at: publishItem, to: copy)
+                } catch let error as CocoaError where error.code == .fileWriteOutOfSpace {
+                    throw CompressionEngineError.insufficientSpace("目标磁盘无法容纳最终压缩包，已保留源文件。")
+                }
+                let lead = split ? copy.appendingPathComponent(archiveName, isDirectory: false) : copy
+                finalStamp = try Stamp(lead)
+                if split { finalParts = try volumes(lead) }
+                try compare(publishItem, with: copy)
+                guard try Stamp(lead) == finalStamp, try (!split || volumes(lead) == finalParts) else {
+                    throw changed(lead)
+                }
+                publishItem = copy
+            }
             try control.commit()
             progress(.finishing)
             // A directory gives a set of split volumes one atomic publication point.
-            let archive = try publish(split ? destination : temporary,
+            let archive = try publish(publishItem,
                                       as: split ? Self.fit(stem, ending: " 分卷") : archiveName, in: directory)
             let outputSize = split ? logicalBytes(of: Dictionary(uniqueKeysWithValues: components.map { ($0.key.path, $0.value) })) : Int64(compressed.size)
             progress(.outputs(paths: [archive.path], bytes: outputSize))
             if deleting {
                 progress(.trashing(detail: "正在移至废纸篓…"))
                 let lead = split ? archive.appendingPathComponent(archiveName) : archive
-                let expected = Dictionary(uniqueKeysWithValues: components.map {
+                let expected = Dictionary(uniqueKeysWithValues: finalParts.map {
                     (archive.appendingPathComponent($0.key.lastPathComponent, isDirectory: false), $0.value)
                 })
-                try moveToTrash(sources, archive: lead, compressed: compressed, parts: expected)
+                try moveToTrash(sources, archive: lead, compressed: finalStamp, parts: expected)
             }
             return archive.lastPathComponent
         }
@@ -742,18 +815,21 @@ final class CompressionEngine: Sendable {
                     interactive: interactive, password: password, failure: failure, percent: percent)
     }
 
-    /// One combined pipe is drained synchronously on the engine's worker queue. No
+    /// Drain synchronously. Binary readback must never mix stdout with diagnostics. No
     /// callbacks from an earlier process can outlive its final status or the next job.
     @discardableResult
     private func runTool(_ tool: URL, _ options: [String], _ paths: [String], in directory: URL,
-                         interactive: Bool = false, password: String? = nil, failure: Failure, percent: (Double) -> Void) throws -> ArchiveListing {
+                         interactive: Bool = false, password: String? = nil, readback: MemoryReadback? = nil,
+                         failure: Failure, percent: (Double) -> Void) throws -> ArchiveListing {
         try control.check()
         let listing = options.first == "l"
         var metadata = ArchiveListing()
         let parentID = try Stamp(directory).id
         let child = Process()
         child.executableURL = tool
-        child.arguments = options + [interactive ? "-bso1" : "-bso0", listing ? "-bsp0" : "-bsp1", "-spd", "-y", "--"] + paths
+        let stdout = interactive || (listing && readback != nil) ? "-bso1" : "-bso0"
+        let reporting = listing || readback != nil ? "-bsp0" : "-bsp1"
+        child.arguments = options + [stdout, reporting, "-spd", "-y", "--"] + paths
         child.currentDirectoryURL = directory
         if let password {
             guard interactive, Self.acceptsPassword(password) else {
@@ -771,7 +847,7 @@ final class CompressionEngine: Sendable {
         }
         let pipe = Pipe()
         child.standardOutput = pipe
-        child.standardError = pipe
+        child.standardError = readback == nil ? pipe : FileHandle.nullDevice
         let pattern = try NSRegularExpression(pattern: #"(?<!\d)(\d{1,3})\s*%"#)
         do { try child.run() } catch { throw failure(error.localizedDescription) }
 
@@ -809,6 +885,18 @@ final class CompressionEngine: Sendable {
             if count < 0 && errno == EINTR { continue }
             guard count >= 0 else { throw failure("读取引擎输出失败。") }
             if count == 0 { eof = true; continue }
+            if let readback {
+                try buffer.withUnsafeBytes { storage in
+                    let bytes = UnsafeRawBufferPointer(rebasing: storage.prefix(count))
+                    if listing { try readback.listing(bytes) }
+                    else { try readback.compare(bytes) }
+                }
+                if !listing && readback.total > 0 {
+                    let value = Int(Double(readback.processed) / Double(readback.total) * 100)
+                    if value > last { last = value; percent(Double(value) / 100) }
+                }
+                continue
+            }
             let data = Data(buffer.prefix(count))
             if listing { try metadata.feed(data) }
             tail.append(data)
@@ -832,6 +920,9 @@ final class CompressionEngine: Sendable {
         }
         child.waitUntilExit()
         guard child.terminationReason == .exit, child.terminationStatus == 0 else {
+            if readback != nil {
+                throw failure("内存回读未完成（退出码 \(child.terminationStatus)）。请检查压缩包和引擎。")
+            }
             if interactive, child.terminationReason == .exit, prompted,
                (password == nil && child.terminationStatus == 255) ||
                (password != nil && child.terminationStatus == 2 && rejected) {

@@ -2,7 +2,7 @@ import Darwin
 import Foundation
 import Compression
 
-/// The dispatch source is process-wide. Read its latest state only when starting work.
+/// The dispatch source is process-wide. Read its latest state at admission and during readback.
 final class MemoryPressure: @unchecked Sendable {
     static let shared = MemoryPressure()
     private let lock = NSLock()
@@ -58,6 +58,8 @@ struct JobOptions: Sendable {
     var packing: Packing = .standard
     var splitMiB = 0
     var conserveEnergy = false
+    var memoryReadback = true
+    var workspaceLimitMiB = 0
     var journal: URL?
 
     static func current() -> Self {
@@ -66,6 +68,10 @@ struct JobOptions: Sendable {
         return .init(packing: Packing(rawValue: prefs.string(forKey: "packing") ?? "") ?? .smart,
                      splitMiB: [100, 500, 1024, 2048, 4000].contains(size) ? size : 0,
                      conserveEnergy: prefs.bool(forKey: "conserveEnergy") || ProcessInfo.processInfo.isLowPowerModeEnabled,
+                     memoryReadback: prefs.object(forKey: "memoryReadback") as? Bool ?? true,
+                     workspaceLimitMiB: WorkspaceBudget.resolvedLimit(
+                         prefs.object(forKey: "workspaceLimitMiB") as? Int ?? -1,
+                         customMiB: prefs.integer(forKey: "customWorkspaceMiB")),
                      journal: WorkspaceLease.directory)
     }
 }
@@ -144,7 +150,7 @@ struct WorkspaceLease: Codable {
                   item.owner > 0, kill(item.owner, 0) != 0, errno == ESRCH else { continue }
             let root = URL(fileURLWithPath: item.path, isDirectory: true)
             guard let now = Self(root), item.parent == now.parent, item.device == now.device, item.inode == now.inode,
-                  item.birth == now.birth, item.nanos == now.nanos else { continue }
+                  item.birth == now.birth, item.nanos == now.nanos, MemoryWorkspace.recover(root) else { continue }
             do { try fm.removeItem(at: root); try fm.removeItem(at: file) }
             catch { continue }
         }

@@ -68,6 +68,15 @@ enum EngineRegression {
             return value
         }
 
+        for variant in ["short", "extra", "wrong", "exit", "duplicate", "ok"] {
+            let dir = "stream-" + variant
+            try write(dir + "/item", "abcd")
+            let good = variant == "ok"
+            run("stream " + variant, [dir + "/item"], fails: !good, moved: good ? 1 : 0)
+            try assertContent(dir + "/item", "abcd")
+            precondition(fm.fileExists(atPath: path(dir + "/item.7z").path) == good)
+        }
+
         try write("stall/item", "keep")
         let control = JobControl()
         let stopped = Events()

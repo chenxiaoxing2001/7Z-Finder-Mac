@@ -473,6 +473,10 @@ struct SettingsView: View {
     @AppStorage("packing") private var packing = Packing.smart.rawValue
     @AppStorage("splitMiB") private var splitMiB = 0
     @AppStorage("conserveEnergy") private var conserveEnergy = false
+    @AppStorage("workspaceLimitMiB") private var workspaceLimitMiB = -1
+    @AppStorage("customWorkspaceMiB") private var customWorkspaceMiB = 0
+    @State private var workspaceDraft = ""
+    @AppStorage("memoryReadback") private var memoryReadback = true
     @AppStorage("logMetrics") private var logMetrics = false
     @ObservedObject var viewModel: SettingsViewModel
     @Environment(\.colorScheme) private var colorScheme
@@ -754,6 +758,74 @@ struct SettingsView: View {
         }
     }
 
+    private static func memorySize(_ bytes: Int64) -> String {
+        let mb = bytes / WorkspaceBudget.mib
+        if mb < 1024 { return "\(mb) MiB" }
+        if mb % 1024 == 0 { return "\(mb / 1024) GiB" }
+        return String(format: "%.1f GiB", Double(mb) / 1024)
+    }
+
+    private var workspaceLimit: Int {
+        WorkspaceBudget.resolvedLimit(workspaceLimitMiB, customMiB: customWorkspaceMiB)
+    }
+
+    private func applyWorkspaceLimit() {
+        guard let value = WorkspaceBudget.parseGiB(workspaceDraft) else { return }
+        customWorkspaceMiB = value
+        workspaceDraft = String(Double(value) / 1024)
+    }
+
+    private var workspaceControls: some View {
+        VStack(alignment: .leading, spacing: 8) {
+            HStack(spacing: 10) {
+                Picker("内存工作区上限", selection: $workspaceLimitMiB) {
+                    ForEach(WorkspaceBudget.choices, id: \.self) { size in
+                        if size == WorkspaceBudget.custom {
+                            Text("自定义…").tag(size)
+                        } else if size == -1 {
+                            Text("自动").tag(size)
+                        } else {
+                            Text(size == 0 ? "关闭" : Self.memorySize(Int64(size) * WorkspaceBudget.mib)).tag(size)
+                        }
+                    }
+                }.controlSize(.small)
+                if workspaceLimitMiB == -1 {
+                    Text("最高 \(Self.memorySize(WorkspaceBudget.automaticLimit()))")
+                        .font(.callout).foregroundStyle(.secondary).fixedSize()
+                }
+            }
+            if workspaceLimitMiB == WorkspaceBudget.custom {
+                let parsed = WorkspaceBudget.parseGiB(workspaceDraft)
+                HStack(spacing: 8) {
+                    TextField("例如 24", text: $workspaceDraft)
+                        .textFieldStyle(.roundedBorder).frame(width: 90)
+                        .accessibilityLabel("自定义工作区上限，单位 GiB")
+                        .onSubmit { applyWorkspaceLimit() }
+                    Text("GiB")
+                    Button("应用") { applyWorkspaceLimit() }
+                        .disabled(parsed == nil || parsed == workspaceLimit)
+                    Text(workspaceLimit == -1 ? "当前为自动" : "已设为 \(Self.memorySize(Int64(workspaceLimit) * WorkspaceBudget.mib))")
+                        .foregroundStyle(.secondary)
+                }
+                .onAppear {
+                    workspaceDraft = workspaceLimit == -1 ? "" : String(Double(workspaceLimit) / 1024)
+                }
+                if parsed == nil {
+                    Text("请输入 0.125 至 \(ProcessInfo.processInfo.physicalMemory >> 30) GiB，可用小数。按回车或点「应用」保存。")
+                        .font(.callout).foregroundStyle(.secondary)
+                        .fixedSize(horizontal: false, vertical: true)
+                }
+            }
+            TimelineView(.periodic(from: .now, by: 4)) { _ in
+                let free = WorkspaceBudget.estimatedAvailableBytes()
+                let room = MemoryWorkspace.available(limit: workspaceLimit, free: free)
+                let available = free.map(Self.memorySize) ?? "未知"
+                Text("系统估算可用 \(available)，工作区当前可分配 \(Self.memorySize(room))。多任务共享额度，按需分配。引擎另占内存，额度不足时改用磁盘暂存。")
+                    .font(.callout).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
+            }
+        }
+    }
+
     private var packingCard: some View {
         glassCard {
             VStack(alignment: .leading, spacing: 10) {
@@ -778,6 +850,12 @@ struct SettingsView: View {
                      : "新任务会生成 .7z.001 等分卷，整组校验后保存在同一文件夹。")
                     .font(.callout).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
                 Divider()
+                workspaceControls
+                Toggle("优先在内存中回读校验", isOn: $memoryReadback)
+                Text(memoryReadback
+                     ? "本机内存 \(ProcessInfo.processInfo.physicalMemory >> 30) GB，比较缓冲区上限 \(CompressionPolicy.readbackBufferBytes() >> 20) MiB。压缩并删除时分块核对，内存紧张时自动缩小。含链接等特殊情况会完整解压校验。"
+                     : "压缩并删除时会完整解压一份临时副本进行校验。")
+                    .font(.callout).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
                 Toggle("节能运行，限制并发和压缩线程", isOn: $conserveEnergy)
                 Toggle("在日志中记录耗时、平均速度和压缩率", isOn: $logMetrics)
             }
