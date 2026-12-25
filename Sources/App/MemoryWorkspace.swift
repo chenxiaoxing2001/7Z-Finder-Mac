@@ -62,11 +62,40 @@ enum WorkspaceBudget {
         return max(0, min(ceiling, free / 5 * 2, free - headroom) - reserved)
     }
 
-    static func required(bytes: Int64, entries: Int, readback: Bool) -> Int64? {
-        guard bytes >= 0, bytes <= Int64.max / 4, entries > 0, entries <= 100_000 else { return nil }
-        // Staged input, worst-case archive, optional restored tree, metadata and slack.
-        let estimate = bytes * (readback ? 3 : 2) + bytes / 10 + Int64(entries) * 16384 + (readback ? 80 : 40) * mib
-        return max(64 * mib, (estimate + mib - 1) / mib * mib)
+    struct Plan {
+        let bytes: Int64
+        let stageInRAM: Bool
+        let archiveInRAM: Bool
+    }
+
+    /// The streamed check only needs a bounded comparison buffer. For large
+    /// inputs prefer a same-volume copy-on-write snapshot and keep the RAM
+    /// filesystem for the archive. An archive near the limit may still fit
+    /// after compression, so allow one bounded attempt at the ceiling.
+    static func plan(bytes: Int64, entries: Int, capacity: Int64,
+                     canClone: Bool, fullReadback: Bool) -> Plan? {
+        let room = max(0, capacity) / mib * mib
+        guard room >= 64 * mib, bytes >= 0, bytes <= room, bytes <= Int64.max / 4,
+              entries > 0, entries <= 100_000 else { return nil }
+        func rounded(_ n: Int64) -> Int64 { max(64 * mib, (n + mib - 1) / mib * mib) }
+        let tree = bytes + Int64(entries) * 8192
+        let archive = bytes + bytes / 100 + Int64(entries) * 4096 + 32 * mib
+        let restore = fullReadback ? tree + bytes / 100 + 64 * mib : 0
+        let complete = rounded(tree + archive + restore)
+        if complete <= room && (!canClone || bytes <= 64 * mib) {
+            return Plan(bytes: complete, stageInRAM: true, archiveInRAM: true)
+        }
+        if !canClone {
+            // Avoid a full staging write on filesystems without copy-on-write.
+            // The checked pending archive is renamed in place on the output disk.
+            let input = rounded(tree + 24 * mib)
+            if input <= room {
+                return Plan(bytes: input, stageInRAM: true, archiveInRAM: false)
+            }
+        }
+        let withRestore = rounded(archive + restore)
+        let request = withRestore <= room ? withRestore : min(room, rounded(archive))
+        return Plan(bytes: request, stageInRAM: false, archiveInRAM: true)
     }
 }
 

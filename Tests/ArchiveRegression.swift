@@ -2,6 +2,7 @@ import Foundation
 
 // Runs in the workflow suite's private directory. No source is moved to the real Trash.
 enum ArchiveRegression {
+    enum TestError: Error { case insufficientMemory }
     final class Result: @unchecked Sendable {
         let done = DispatchSemaphore(value: 0)
         var terminal: CompressionHUDPhase?
@@ -10,6 +11,8 @@ enum ArchiveRegression {
         var inMemory = false
         var onDisk = false
         var ram = false
+        var attemptedRAM = false
+        var diskWrite = false
     }
     static func run(in parent: URL) throws {
         let root = parent.appendingPathComponent("1.1.0")
@@ -27,6 +30,8 @@ enum ArchiveRegression {
                 switch phase {
                 case .compressing(_, let detail):
                     capture.ram = detail.hasPrefix("内存压缩")
+                    if capture.ram { capture.attemptedRAM = true }
+                    if detail.hasPrefix("磁盘写入") { capture.diskWrite = true }
                     if cancel { control.cancel() }
                 case .verifying(let fraction, let detail):
                     if detail.contains("内存") {
@@ -41,7 +46,8 @@ enum ArchiveRegression {
                 default: break
                 }
             }
-            precondition(capture.done.wait(timeout: .now() + 30) == .success)
+            let timeout = options.workspaceLimitMiB >= 8192 ? 300 : 60
+            precondition(capture.done.wait(timeout: .now() + .seconds(timeout)) == .success)
             switch capture.terminal {
             case .failed(let reason):
                 guard let failure, reason.contains(failure), !capture.trashed else { fatalError(reason) }
@@ -164,9 +170,64 @@ enum ArchiveRegression {
             precondition(!names.contains { $0.hasPrefix(".7z_") })
             print("PASS cancelled RAM workspace released")
             try large.write(to: file("比对资料/第二份.bin"))
-            let tooBig = launch(.trashSource, collection, options: JobOptions(workspaceLimitMiB: 128))
-            precondition(!tooBig.ram && tooBig.inMemory && tooBig.trashed)
+            let multi = launch(.trashSource, collection, options: JobOptions(workspaceLimitMiB: 128))
+            precondition(multi.ram && multi.inMemory && multi.trashed)
+            print("PASS streaming no longer reserves a full readback tree for folders")
+            func sparse(_ name: String, size: UInt64) throws {
+                let item = file(name)
+                precondition(fm.createFile(atPath: item.path, contents: nil))
+                let writer = try FileHandle(forWritingTo: item)
+                try writer.truncate(atOffset: size)
+                try writer.seek(toOffset: size - 8)
+                try writer.write(contentsOf: Data("lastbyte".utf8))
+                try writer.close()
+            }
+            let fast = JobOptions(packing: .fast, workspaceLimitMiB: 128)
+            try sparse("limit.bin", size: 128 << 20)
+            let close = launch(.trashSource, "limit.bin", options: fast)
+            precondition(close.ram && close.inMemory && !close.onDisk && close.trashed)
+            print("PASS input equal to workspace capacity compresses and streams in RAM")
+            let full = launch(.trashSource, "limit.bin", options: JobOptions(packing: .fast, memoryReadback: false, workspaceLimitMiB: 128))
+            precondition(full.ram && full.onDisk && full.trashed)
+            print("PASS explicit full check moves only the restored tree out of a tight volume")
+            let store = launch(.keepSource, "limit.bin", options: JobOptions(packing: .store, workspaceLimitMiB: 128))
+            precondition(store.diskWrite && !store.attemptedRAM && !store.trashed)
+            print("PASS oversized store archive bypasses a guaranteed RAM overflow")
+            try sparse("over.bin", size: (128 << 20) + 1)
+            let tooBig = launch(.trashSource, "over.bin", options: fast)
+            precondition(!tooBig.attemptedRAM && tooBig.inMemory && tooBig.trashed)
             print("PASS over-budget task uses disk staging with streaming verification")
+
+            let randomSource = try FileHandle(forReadingFrom: URL(fileURLWithPath: "/dev/urandom"))
+            let noiseFile = file("large-noise.bin")
+            precondition(fm.createFile(atPath: noiseFile.path, contents: nil))
+            let writer = try FileHandle(forWritingTo: noiseFile)
+            for _ in 0..<128 {
+                let chunk = try randomSource.read(upToCount: 1 << 20)!
+                precondition(chunk.count == 1 << 20)
+                try writer.write(contentsOf: chunk)
+            }
+            try writer.close()
+            try randomSource.close()
+            let retry = launch(.trashSource, "large-noise.bin", options: JobOptions(packing: .fast, splitMiB: 16, workspaceLimitMiB: 128))
+            precondition(retry.attemptedRAM && retry.diskWrite && retry.trashed && retry.inMemory)
+            _ = launch(.extract, "large-noise 分卷/large-noise.7z.001")
+            precondition(fm.contentsEqual(atPath: noiseFile.path, andPath: file("large-noise 分卷/large-noise.bin").path))
+            print("PASS real RAM exhaustion retries on disk and verifies all split volumes")
+
+            if CommandLine.arguments.contains("--with-8gib") {
+                let big = JobOptions(packing: .fast, workspaceLimitMiB: 8192)
+                try sparse("8GiB.bin", size: 8 << 30)
+                for mode in [CompressionMode.keepSource, .trashSource] {
+                    let budget = MemoryWorkspace.available(limit: 8192, free: WorkspaceBudget.estimatedAvailableBytes())
+                    print("8 GiB test \(mode), available \(budget >> 20) MiB")
+                    guard budget >= 8 << 30 else { throw TestError.insufficientMemory }
+                    let result = launch(mode, "8GiB.bin", options: big)
+                    precondition(result.ram && !result.diskWrite && !result.onDisk)
+                    precondition(result.inMemory == (mode == .trashSource) && result.trashed == (mode == .trashSource))
+                    print("PASS actual 8 GiB sparse input, 8 GiB workspace, \(mode)")
+                }
+            }
         }
         let workspace = file(".7z_" + UUID().uuidString)
         try fm.createDirectory(at: workspace, withIntermediateDirectories: false, attributes: [.posixPermissions:0o700])

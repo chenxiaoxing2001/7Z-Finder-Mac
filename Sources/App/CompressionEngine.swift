@@ -565,10 +565,19 @@ final class CompressionEngine: Sendable {
 
         let publishedName = try inWorkspace(in: directory) { diskRoot in
             var memory: MemoryWorkspace?
-            if options.workspaceLimitMiB != 0,
-               let bytes = WorkspaceBudget.required(bytes: totalBytes, entries: sources.reduce(0) { $0 + $1.entryCount },
-                                                    readback: deleting || sources.contains(where: { $0.links })) {
-                memory = MemoryWorkspace.create(in: diskRoot, bytes: bytes, limit: options.workspaceLimitMiB)
+            var layout: WorkspaceBudget.Plan?
+            if options.workspaceLimitMiB != 0 {
+                let room = MemoryWorkspace.available(limit: options.workspaceLimitMiB,
+                                                     free: WorkspaceBudget.estimatedAvailableBytes())
+                let info = try? directory.resourceValues(forKeys: [.volumeSupportsFileCloningKey])
+                let canClone = info?.volumeSupportsFileCloning == true &&
+                    sources.allSatisfy { $0.stamp.id.device == first.stamp.id.device }
+                let restore = (deleting && !options.memoryReadback) || sources.contains(where: { $0.links })
+                layout = WorkspaceBudget.plan(bytes: totalBytes, entries: sources.reduce(0) { $0 + $1.entryCount },
+                                              capacity: room, canClone: canClone, fullReadback: restore)
+                if let layout {
+                    memory = MemoryWorkspace.create(in: diskRoot, bytes: layout.bytes, limit: options.workspaceLimitMiB)
+                }
             }
             if MemoryPressure.shared.constrained {
                 memory?.closeVolume()
@@ -576,27 +585,66 @@ final class CompressionEngine: Sendable {
             }
             defer { memory?.closeVolume() }
             try control.check()
-            let root = memory?.url ?? diskRoot
             progress(.staging(detail: "正在整理 \(sources.count) 个项目…"))
-            let input = try makeDirectory("input", in: root)
+            var inputRoot = layout?.stageInRAM == true ? memory?.url ?? diskRoot : diskRoot
+            var input = try makeDirectory("input", in: inputRoot)
             var readback = deleting && options.memoryReadback ? MemoryReadback(input: input) : nil
-            let (staged, hasLinks, level) = try stage(sources, in: input, readback: &readback)
+            let staged: [URL], hasLinks: Bool, level: Int
+            do {
+                (staged, hasLinks, level) = try stage(sources, in: input, readback: &readback)
+            } catch CompressionEngineError.insufficientSpace where inputRoot != diskRoot {
+                // Resource forks and metadata may exceed the logical input estimate.
+                try control.check()
+                memory?.closeVolume()
+                memory = nil
+                inputRoot = diskRoot
+                input = try makeDirectory("input", in: diskRoot)
+                readback = deleting && options.memoryReadback ? MemoryReadback(input: input) : nil
+                (staged, hasLinks, level) = try stage(sources, in: input, readback: &readback)
+            }
             let checkReadback = deleting || hasLinks
-            let destination = split ? try makeDirectory("parts", in: root) : root
-            let temporary = destination.appendingPathComponent(split ? archiveName : "pending.7z", isDirectory: false)
-            let out = split ? destination.appendingPathComponent(base, isDirectory: false) : temporary
             progress(.plan(bytes: totalBytes, readback: checkReadback))
-            let compressionDetail = memory == nil ? archiveName : "内存压缩：" + archiveName
-            progress(.compressing(progress: 0, detail: compressionDetail))
             let limit = CompressionPolicy.threadCount(totalBytes: totalBytes)
             let threadCap = MemoryPressure.shared.constrained ? 1 : (options.conserveEnergy || level == 7 ? 2 : limit)
             let threads = min(limit, threadCap)
             var compressOptions = ["a", "-t7z", "-mx=\(level)", "-mmt=\(threads)", "-snl"]
             if split { compressOptions.append("-v\(options.splitMiB)m") }
-            try runTool(tool, compressOptions, [out.path, targetName],
-                        in: input, failure: CompressionEngineError.compressionFailed) {
-                progress(.compressing(progress: $0, detail: compressionDetail))
+            var root = layout?.archiveInRAM == true ? memory?.url ?? diskRoot : diskRoot
+            // Stored data cannot shrink. Skip a doomed in-memory write when
+            // the payload alone would fill the remaining filesystem.
+            if root != diskRoot, level == 0, let free = Self.usableBytes(root),
+               free <= totalBytes + 65536 {
+                root = diskRoot
             }
+            func encode(in workspace: URL) throws -> (destination: URL, temporary: URL) {
+                try control.check()
+                let destination = split ? try makeDirectory("parts", in: workspace) : workspace
+                let temporary = destination.appendingPathComponent(split ? archiveName : "pending.7z", isDirectory: false)
+                let out = split ? destination.appendingPathComponent(base, isDirectory: false) : temporary
+                let detail = workspace != diskRoot ? "内存压缩：" + archiveName :
+                    (memory != nil ? "磁盘写入：" + archiveName : archiveName)
+                progress(.compressing(progress: 0, detail: detail))
+                if workspace == diskRoot && inputRoot == diskRoot {
+                    memory?.closeVolume()
+                    memory = nil
+                }
+                try runTool(tool, compressOptions, [out.path, targetName], in: input,
+                            failure: CompressionEngineError.compressionFailed) {
+                    progress(.compressing(progress: $0, detail: detail))
+                }
+                return (destination, temporary)
+            }
+            let destination: URL, temporary: URL
+            do {
+                (destination, temporary) = try encode(in: root)
+            } catch CompressionEngineError.insufficientSpace where root != diskRoot {
+                // Only retry an out-of-space error during creation, never a
+                // verification or publication error. Reuse the identical snapshot.
+                try control.check()
+                root = diskRoot
+                (destination, temporary) = try encode(in: diskRoot)
+            }
+            let archiveInRAM = root != diskRoot
             let components = split ? try volumes(temporary) : [:]
             let compressed = try Stamp(temporary)
             guard compressed.isFile, compressed.size > 0 else {
@@ -629,9 +677,12 @@ final class CompressionEngine: Sendable {
             }
             if checkReadback && !verifiedInMemory {
                 try control.check()
-                // Only a disk readback requires space for an entire restored copy.
+                // Only a full readback requires space for an entire restored copy.
                 let required = CompressionPolicy.readbackRequiredBytes(for: totalBytes)
-                if let available = availableSpace(root), available < required {
+                // A listing can turn out to require a full check after creation.
+                // Route only that restored tree to disk if the RAM volume is tight.
+                let restoreRoot = archiveInRAM && (Self.usableBytes(root) ?? 0) >= required ? root : diskRoot
+                if let available = availableSpace(restoreRoot), available < required {
                     throw CompressionEngineError.insufficientSpace("""
                         回读校验约需 \(ByteCountFormatter.string(fromByteCount: required, countStyle: .file)) 可用空间，\
                         当前仅剩 \(ByteCountFormatter.string(fromByteCount: available, countStyle: .file))。\
@@ -640,7 +691,7 @@ final class CompressionEngine: Sendable {
                 }
                 // A successful 't' cannot detect a missing input. Read the archive back
                 // and compare every entry (including empty directories) before publishing.
-                let restored = try makeDirectory("restored", in: root)
+                let restored = try makeDirectory("restored", in: restoreRoot)
                 progress(.verifying(progress: 0.45, detail: "正在回读压缩包…"))
                 // 7zz can create a link that its own extraction policy rejects. Keep
                 // its link protections enabled and refuse to publish such an archive.
@@ -665,7 +716,7 @@ final class CompressionEngine: Sendable {
             var publishItem = split ? destination : temporary
             var finalStamp = compressed
             var finalParts = components
-            if memory != nil {
+            if archiveInRAM {
                 // Only the checked archive crosses onto the destination filesystem.
                 // Recheck the copy before publishing and bind trash guards to its new identity.
                 try control.check()
@@ -702,6 +753,12 @@ final class CompressionEngine: Sendable {
             return archive.lastPathComponent
         }
         progress(.completed(archiveName: publishedName, trashedCount: deleting ? sources.count : 0, isExtract: false))
+    }
+
+    private static func usableBytes(_ root: URL) -> Int64? {
+        var info = statfs()
+        guard statfs(root.path, &info) == 0 else { return nil }
+        return Int64(info.f_bavail) * Int64(info.f_bsize)
     }
 
     /// Free space reported for the volume holding `url`, or nil when the filesystem cannot
@@ -929,8 +986,9 @@ final class CompressionEngine: Sendable {
                 throw PasswordNeeded()
             }
             let diagnostics = String(decoding: tail, as: UTF8.self)
-            if diagnostics.localizedCaseInsensitiveContains("No space left on device") ||
-               diagnostics.localizedCaseInsensitiveContains("not enough space") {
+            if diagnostics.localizedCaseInsensitiveContains("not enough space") ||
+               diagnostics.localizedCaseInsensitiveContains("no space left") ||
+               diagnostics.localizedCaseInsensitiveContains("disk full") {
                 throw CompressionEngineError.insufficientSpace("请释放空间后重试。")
             }
             if let file = paths.first, let series = ArchiveName.series((file as NSString).lastPathComponent),

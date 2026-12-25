@@ -119,7 +119,9 @@ struct ProgressEntry: Identifiable, Equatable {
         case .skipped: return "已跳过"
         case .preparing: return "准备中"
         case .staging: return "整理中"
-        case .compressing(_, let detail): return detail.hasPrefix("内存压缩：") ? "内存压缩" : "压缩中"
+        case .compressing(_, let detail):
+            if detail.hasPrefix("内存压缩：") { return "内存压缩" }
+            return detail.hasPrefix("磁盘写入：") ? "磁盘写入" : "压缩中"
         case .extracting: return "解压中"
         case .verifying(_, let detail):
             if detail.contains("内存") { return "内存回读" }

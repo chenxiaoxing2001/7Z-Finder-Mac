@@ -86,17 +86,30 @@ enum LargeFileRegression {
               WorkspaceBudget.estimatedPages(free: 100, inactive: 40, fileBacked: 200, speculative: 20) == 140 &&
               WorkspaceBudget.estimatedPages(free: 100, inactive: 40, fileBacked: 0, speculative: 20) == 100,
               "cache estimate excludes speculative pages and bounds cache allowance")
-        check(WorkspaceBudget.required(bytes: 5 << 30, entries: 1, readback: false)! < 16 << 30,
-              "5 GiB file fits the new 16 GiB workspace")
+        func plan(_ bytes: Int64, room: Int64 = 8 << 30, clone: Bool = true, restore: Bool = false) -> WorkspaceBudget.Plan? {
+            WorkspaceBudget.plan(bytes: bytes, entries: 1, capacity: room, canClone: clone, fullReadback: restore)
+        }
+        for size: Int64 in [4 << 30, 7 << 30, (8 << 30) - 1, 8 << 30] {
+            let p = plan(size)!
+            check(p.bytes <= 8 << 30 && p.archiveInRAM && !p.stageInRAM,
+                  "APFS snapshot leaves the RAM volume for the archive, \(size) input bytes")
+        }
+        check(plan(8 << 30)!.bytes == 8 << 30 && plan((8 << 30) + 1) == nil, "strict 8 GiB cap")
+        check(plan(7 << 30, room: 6 << 30) == nil, "respect lower available budget")
+        check(plan(5 << 30, room: 16 << 30, restore: true)!.bytes > 10 << 30, "full readback can reserve a restored tree")
+        check(plan(5 << 30, room: 16 << 30)!.bytes < 6 << 30, "streaming readback does not reserve another copy")
+        let nonClone = plan(7 << 30, clone: false)!
+        check(nonClone.stageInRAM && !nonClone.archiveInRAM, "non-cloning disk avoids a staging write")
+        check(plan(1 << 30, clone: false)!.archiveInRAM && plan(1 << 30, clone: false)!.stageInRAM,
+              "non-cloning disk can still keep both copies in RAM when they fit")
         let available = WorkspaceBudget.estimatedAvailableBytes()
         let room = MemoryWorkspace.available(limit: -1, free: available)
         print("Local memory in MiB: physical \(ProcessInfo.processInfo.physicalMemory >> 20), estimated available \((available ?? 0) >> 20), automatic limit \(WorkspaceBudget.automaticLimit() >> 20), remaining \(room >> 20)")
         check(capacity(512, 8192, 128) == 384 && capacity(128, 8192, 128) == 0, "concurrent tasks share cap")
         check(capacity(8192, 10240) == 4096 && capacity(512, 4196) == 100, "free memory and headroom both limit workspace")
         check(capacity(512, 8192, 0, true) == 0 && capacity(8192, 900) == 0, "pressure and low RAM bypass memory workspace")
-        check(WorkspaceBudget.required(bytes: 100 * mb, entries: 1, readback: true)! > 300 * mb,
-              "reserve archive, source, readback and overhead")
-        check(WorkspaceBudget.required(bytes: .max, entries: 1, readback: false) == nil, "huge jobs cannot overflow budget")
+        check(plan(100 * mb, room: 128 * mb)!.archiveInRAM, "100 MiB source is eligible on 128 MiB")
+        check(plan(.max) == nil, "huge jobs cannot overflow budget")
         let gib: Int64 = 1024 * 1024 * 1024
         let gibU: UInt64 = 1024 * 1024 * 1024
         check(CompressionPolicy.exclusiveJobBytes == 4 * gib, "large job threshold is 4 GiB")
